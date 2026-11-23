@@ -95,6 +95,15 @@ The native controller and financial actions remain unchanged. Validate with
 `php test/test_navigation.php` and `php test/test_movement_columns.php`, which
 uses the installed native column selector, including text-browser mode.
 
+Since 1.21.3, ordinary movement deletion retains the current native list filters,
+sort and page through its native confirmation dialog. The hook carries only
+allowlisted list state in that request, without session-global filter storage.
+Native `confirm_delete`, permissions and CSRF remain responsible for deletion;
+Cancel retains the filtered list. Deploy `class/actions_kreabank.class.php` with
+`lib/kreabank_movement_list.lib.php`. No core patch, schema, menu refresh or job
+change is needed. `php test/test_movement_delete.php` exercises the installed
+native parsing, confirmation and delete controller with synthetic records only.
+
 The native Dolibarr left menu remains visible with its standard layout and
 responsive behavior. For internal workspace readers, the existing `leftblock`
 hook retains the native Entry list as **Movements** (pt_PT: **Movimentos**) directly

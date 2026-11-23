@@ -29,6 +29,9 @@ class ActionsKreaBank extends CommonHookActions
 	/** @var string */
 	public $resprints = '';
 
+	/** @var int Native movement awaiting the ordinary delete confirmation. */
+	private $movementDeleteRowId = 0;
+
 	/**
 	 * Constructor.
 	 *
@@ -160,7 +163,7 @@ class ActionsKreaBank extends CommonHookActions
 	/** Apply the explicit matched-movements view before native pagination/counting. */
 	public function printFieldListWhere($parameters, &$object, &$action, $hookmanager)
 	{
-		global $user, $conf, $param;
+		global $user, $conf, $param, $search_type, $search_accountancy_code;
 		$this->resprints = '';
 		if (!$this->bankingContextAllowed()) {
 			return 0;
@@ -170,6 +173,13 @@ class ActionsKreaBank extends CommonHookActions
 		if ($page === 'list.php') {
 			$this->resprints = ' AND b.entity=' . (int) $conf->entity;
 		} elseif ($page === 'bankentries_list.php') {
+			$param = str_replace('$&search_fk_bordereau=', '&search_fk_bordereau=', (string) $param);
+			// Native links omit the accounting filter and use an unread payment-type alias.
+			foreach (array('search_type' => $search_type, 'search_accountancy_code' => $search_accountancy_code) as $name => $value) {
+				if (isset($value) && $value !== '' && strpos((string) $param, '&' . $name . '=') === false) {
+					$param .= '&' . $name . '=' . urlencode($value);
+				}
+			}
 			$this->resprints = ' AND ba.entity=' . (int) $conf->entity;
 			if (GETPOSTISSET('account_context')) {
 				$accountId = max(0, GETPOSTINT('account_context'));
@@ -325,6 +335,12 @@ class ActionsKreaBank extends CommonHookActions
 		if ($accountId > 0) {
 			kreabankNavigationAccount($accountId);
 		}
+		if ($page === 'bankentries_list.php' && $action === 'delete' && GETPOSTINT('rowid') > 0
+			&& $user->hasRight('banque', 'modifier')) {
+			// Render the native dialog with list state; confirm_delete still executes in core.
+			$this->movementDeleteRowId = GETPOSTINT('rowid');
+			$action = '';
+		}
 		return 0;
 	}
 
@@ -389,7 +405,7 @@ class ActionsKreaBank extends CommonHookActions
 	/** Replace the duplicate native navigation with the same single banking header. */
 	public function printCommonFooter($parameters, &$object, &$action, $hookmanager)
 	{
-		global $user, $conf, $langs;
+		global $user, $conf, $langs, $form, $param, $sortfield, $sortorder;
 		$this->resprints = '';
 		// Standalone forms retain native navigation and execution.
 		$page = basename($_SERVER['PHP_SELF'] ?? '');
@@ -435,6 +451,11 @@ class ActionsKreaBank extends CommonHookActions
 		$ordinaryMovements = $page === 'bankentries_list.php' && $accountId > 0 && $action === '' && GETPOST('action', 'aZ09') === '';
 		$this->resprints = '<div id="kreabank-native-context">' . $html . '</div><script nonce="' . dol_escape_htmltag(getNonce()) . '">'
 			. '(function(){document.body.classList.add("kb-native-bank"' . ($ordinaryMovements ? ',"kb-native-movements"' : '') . ');var panel=document.getElementById("kreabank-native-context"),target=document.getElementById("id-right");if(panel&&target){target.insertBefore(panel,target.firstChild);}' . $redirect . '})();</script>';
+		if ($page === 'bankentries_list.php' && $this->movementDeleteRowId > 0 && $user->hasRight('banque', 'modifier')) {
+			require_once __DIR__ . '/../lib/kreabank_movement_list.lib.php';
+			$url = kreabankMovementDeleteUrl((string) $param, GETPOSTINT('page'), (string) $sortfield, (string) $sortorder, $this->movementDeleteRowId);
+			$this->resprints .= $form->formconfirm($url, $langs->trans('DeleteTransaction'), $langs->trans('ConfirmDeleteTransaction'), 'confirm_delete', null, '', 1);
+		}
 		return 0;
 	}
 

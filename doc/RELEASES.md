@@ -1,5 +1,9 @@
 # Changelog
 
+## 1.21.3 — 2026-11-23
+
+- Preserve native movement-list filters, sorting and pagination through delete confirmation and completion, including payment type, accounting code and extra-field filters. Keep native permissions, confirmation, CSRF and financial deletion unchanged.
+
 ## 1.21.2 — 2026-11-19
 
 - Keep Ref. / type values on one truncated line in the bank/ERP balances report so long references no longer increase row height. Retain the full reference on hover, for filtering and in CSV exports.
