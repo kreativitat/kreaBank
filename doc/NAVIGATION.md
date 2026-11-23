@@ -104,6 +104,14 @@ Cancel retains the filtered list. Deploy `class/actions_kreabank.class.php` with
 change is needed. `php test/test_movement_delete.php` exercises the installed
 native parsing, confirmation and delete controller with synthetic records only.
 
+The focused fix from `6b39039475f00b10d451bac2161d149cab6d5f21` was deployed to
+production on 2026-11-23 using only those two files, with guarded preimages and
+live hash readbacks. Existing release markers and native source were retained.
+All 46 synthetic controller checks passed on production PHP 8.1.34; source CI
+passed on PHP 8.1/8.3 and Node 20. The internal browser verified the retained
+filter/sort/page in the live confirmation URL and Cancel preserving the filtered
+list. No real movement was deleted to test the fix.
+
 The native Dolibarr left menu remains visible with its standard layout and
 responsive behavior. For internal workspace readers, the existing `leftblock`
 hook retains the native Entry list as **Movements** (pt_PT: **Movimentos**) directly
