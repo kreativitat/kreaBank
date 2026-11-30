@@ -1,5 +1,9 @@
 # Changelog
 
+## 1.21.4 — 2026-11-30
+
+- Keep new bank-account references out of existing-account navigation checks so native account creation and form refreshes can proceed. Preserve native permissions, validation and existing-account ownership checks.
+
 ## 1.21.3 — 2026-11-23
 
 - Preserve native movement-list filters, sorting and pagination through delete confirmation and completion, including payment type, accounting code and extra-field filters. Keep native permissions, confirmation, CSRF and financial deletion unchanged.

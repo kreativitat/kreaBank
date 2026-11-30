@@ -376,6 +376,10 @@ class ActionsKreaBank extends CommonHookActions
 	private function nativeAccountId($page)
 	{
 		global $db, $conf;
+		// Native creation uses ref for the new account, not an existing workspace account.
+		if ($page === 'card.php' && in_array(GETPOST('action', 'aZ09'), array('create', 'add'), true)) {
+			return 0;
+		}
 		if ($page === 'line.php') {
 			$id = GETPOSTINT('rowid');
 			$r = $db->query('SELECT b.fk_account FROM ' . $db->prefix() . 'bank b JOIN ' . $db->prefix() . 'bank_account ba ON ba.rowid=b.fk_account WHERE b.rowid=' . $id . ' AND ba.entity=' . (int) $conf->entity);
@@ -425,7 +429,8 @@ class ActionsKreaBank extends CommonHookActions
 			}
 			return 0;
 		}
-		if ($page === 'card.php' && ($action === 'create' || GETPOST('action', 'aZ09') === 'create')) {
+		if ($page === 'card.php' && (in_array($action, array('create', 'add'), true)
+			|| in_array(GETPOST('action', 'aZ09'), array('create', 'add'), true))) {
 			return 0;
 		}
 		if (!$this->bankingContextAllowed()) {

@@ -225,6 +225,37 @@ $user->allowed = array('banque.lire', 'kreabank.reconciliation.read');
 $_SERVER['PHP_SELF'] = '/compta/bank/card.php';
 $action = 'create';
 checkNavigation($hooks->printCommonFooter(array(), $object, $action, null) === 0 && $hooks->resprints === '' && count($db->queries) === $queryCount, 'New-account creation keeps only the native form without workspace navigation');
+foreach (array('GET', 'POST') as $method) {
+	foreach (array('create', 'add') as $creationAction) {
+		foreach (array(array(), array('id' => 999, 'account' => 999, 'search_account' => 999)) as $staleContext) {
+			$_SERVER['REQUEST_METHOD'] = $method;
+			$navigationRequest = array_merge($staleContext, array('action' => $creationAction, 'ref' => 'NEW_TEST'));
+			$action = $creationAction;
+			$queryCount = count($db->queries);
+			checkNavigation($hooks->doActions(array(), $object, $action, null) === 0 && $action === $creationAction
+				&& count($db->queries) === $queryCount, 'Native account creation never resolves new reference or stale context as an existing account');
+			$hooks->resprints = 'previous hook output';
+			checkNavigation($hooks->printCommonFooter(array(), $object, $action, null) === 0 && $hooks->resprints === ''
+				&& count($db->queries) === $queryCount, 'Native creation and save retain their form without existing-account navigation');
+		}
+	}
+}
+foreach (array('card.php', 'bankentries_list.php') as $page) {
+	foreach (($page === 'card.php' ? array('', 'edit', 'update') : array('create', 'add')) as $existingAction) {
+		foreach (array(array('ref' => 'FOREIGN_TEST'), array('id' => 999)) as $foreignContext) {
+			$_SERVER['PHP_SELF'] = '/compta/bank/' . $page;
+			$navigationRequest = array_merge($foreignContext, array('action' => $existingAction));
+			$action = $existingAction;
+			try {
+				$hooks->doActions(array(), $object, $action, null);
+				throw new RuntimeException('Foreign account accepted outside native creation');
+			} catch (LogicException $e) {
+				checkNavigation($e->getMessage() === 'Forbidden', 'Existing-account ownership remains enforced outside native account creation');
+			}
+		}
+	}
+}
+$_SERVER['REQUEST_METHOD'] = 'GET';
 $action = '';
 $_SERVER['PHP_SELF'] = '/compta/bank/bankentries_list.php';
 $navigationRequest = array();
