@@ -243,3 +243,36 @@ and appended locale keys. Preserve preimages and any independent locale changes.
 No schema migration, menu refresh, module reactivation or scheduler change is
 needed. Roll back the hook first and restore exact preimages; remove only new
 assets that still match the deployed checksums.
+
+## Native bank-account creation
+
+On native `card.php` requests with action `create` or `add`, `ref` identifies the
+new account. Do not resolve it, or retained account filters, as an existing
+workspace account. Both the action hook and footer must leave native creation
+and form refreshes available. Existing-account reads/updates and other banking
+pages retain their current-company ownership checks; native permissions,
+validation, CSRF and account creation remain in Dolibarr.
+
+The 2026-11-30 production patch deployed only
+`class/actions_kreabank.class.php` from source
+[`a0921af`](https://github.com/kreativitat/kreaBank/commit/a0921af744dc3332be4687c9318e920cf7bf7a93)
+(source release 1.21.4), with SHA-256
+`053b7bbed58ceaf9c9f84dca537669e350b8d3d7e6d19703e8b7958f5f331044`.
+The live descriptor (1.20.72) and packaged version marker (1.20.69) were preserved,
+along with other runtime differences; this was not a full module replacement.
+
+The guarded SSH deployment verified the expected preimage, zero active jobs,
+private rollback archive and exact live file readback. Immediate read-only native
+database snapshots retained all 48 monitored financial-table counts, account
+records, ledger/staging aggregates, configuration, scheduler definitions, menus
+and protected source. No schema, registration, module activation or financial
+operation was needed.
+
+`test/test_navigation.php` passed 368 checks, including creation with new references
+and stale context plus existing-account denial. Source CI passed on PHP 8.1/8.3;
+the deployed hook passed syntax and 28 synthetic creation/ownership checks on
+production PHP 8.1.34 without an ERP bootstrap or database. The internal browser
+verified a live new-reference/type-change POST refresh retained the form and
+reference without an access-denied response. No account was created or saved as
+a test. Rollback restores only the verified hook preimage from the private
+`kreabank-account-create-20261130` deployment archive.
