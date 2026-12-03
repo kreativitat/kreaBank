@@ -184,3 +184,25 @@ Visual row-height and print-layout acceptance is **UNVERIFIED** for this patch:
 both internal-browser and Chrome access were unavailable in the chat. Synthetic
 DOM checks confirmed full escaped tooltip/text retention, suffix filtering and
 unchanged complete CSV references.
+
+### Historical native dates — 2026-12-03
+
+The date-reader fix from
+[`216dcab`](https://github.com/kreativitat/kreaBank/commit/216dcab86fafa20ae377852a72b372c7002cd449)
+was deployed only to `class/KreaBankMonthlyReport.class.php`. Its SHA-256 is
+`f20c10abd95180d55ccce8e6a46db689950aa9b0ebfd168ae53f9e2d157eb59f`;
+the guarded preimage was retained privately for rollback. Existing module release
+markers and all financial records, configuration and jobs were retained.
+
+The affected account's report now displays all twelve native month-end balances
+and five bank closes supported by available history. All twelve native figures
+matched independent owner-scoped SQL sums in a read-only transaction. Existing
+opening and reconciliation-link discrepancies remain visible for review; missing
+earlier bank history remains unknown. The stored historical date was not changed.
+
+Production PHP 8.1.34 lint, PHP 8.1 regression/render/export checks, guarded
+disposable database suites and source CI passed. The internal browser verified
+the restored table; a dedicated Chrome cPanel terminal supplied the hosting
+fallback after SSH timed out and internal hosting authentication had expired.
+Only the source class was replaced atomically, followed by timestamp refresh for
+opcode revalidation. No schema migration or module reactivation was required.
