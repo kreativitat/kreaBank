@@ -35,6 +35,25 @@ $boundary = array('entity'=>1,'fk_bank_account'=>101,'currency'=>'EUR','start_da
 	'opening_balance'=>'100.00000001','ledger_balance'=>'100.00000001','adjustment_amount'=>'0','fk_adjustment_bank_line'=>0,'statement_ref'=>'OPEN');
 $opened = $monthly->assembleWithBalances($account,'2026-03',$source,$native,'',$boundary);
 monthlyViewCheck($opened['balances'][0]['bank'] === '100.00000001' && $opened['balances'][1]['bank'] === '120.00000003', 'Opening applicability is evaluated separately for each month');
+$historical = monthlyNative(13,'0202-01-31 12:36:00','-5.00000001',true);
+$historical['num_releve'] = 'OPEN';
+$earlyBoundary = $boundary;
+$earlyBoundary['opening_balance'] = $earlyBoundary['ledger_balance'] = '95.00000000';
+$earlyNative = array($native[0], $historical, $native[1]);
+$earlySource = $source;
+$earlySource[0]['running_balance'] = '95.00000000';
+$earlySource[1]['running_balance'] = '115.00000002';
+$early = $monthly->assembleWithBalances($account,'2026-03',$earlySource,$earlyNative,'',$earlyBoundary);
+monthlyViewCheck(array_column($early['balances'],'bank') === array('95.00000000','115.00000002','115.00000002')
+	&& array_column($early['balances'],'ledger') === array('95.00000000','89.99999999','89.99999999'),
+	'Native calendar dates with leading-zero years retain exact annual bank and ERP closes');
+monthlyViewCheck(monthlyIssue($early,'InvalidDates')['status'] === 'ok' && $early['map']['opening_valid']
+	&& !in_array('native:13',array_column($early['ledger_pending'],'id'),true),
+	'An intact historical native movement remains covered by the confirmed opening without changing its date');
+$earlyDirect = $monthly->assemble($account,'2026-02',$earlySource,$earlyNative,'',$earlyBoundary);
+monthlyViewCheck($early['balances'][1]['bank'] === $earlyDirect['map']['bank_close']
+	&& $early['balances'][1]['ledger'] === $earlyDirect['map']['ledger_close'],
+	'Annual and direct-month balances agree for historical leading-zero native years');
 try { $monthly->assembleWithBalances(array_merge($account,array('entity'=>2)),'2026-03',$source,$native); throw new RuntimeException('Foreign report accepted'); }
 catch (InvalidArgumentException $e) { monthlyViewCheck(true, 'Foreign owner account remains denied'); }
 

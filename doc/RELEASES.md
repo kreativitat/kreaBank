@@ -1,5 +1,9 @@
 # Changelog
 
+## 1.21.5 — 2026-12-03
+
+- Preserve valid historical native dates with leading-zero years in monthly reports, including their exact ledger totals and confirmed opening checks. Missing, zero-year and impossible dates remain unavailable.
+
 ## 1.21.4 — 2026-11-30
 
 - Keep new bank-account references out of existing-account navigation checks so native account creation and form refreshes can proceed. Preserve native permissions, validation and existing-account ownership checks.

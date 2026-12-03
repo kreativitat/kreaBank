@@ -55,6 +55,16 @@ checkMonthly($r['bank']['count']===0 && monthlyIssue($r,'CurrencyMismatch')['sta
 $bad = monthlyBank(2,'2026-02-30','5.00','15.00');
 $r = $monthly->assemble($account,'2026-09',array($bad),array());
 checkMonthly($r['bank_rows'][0]['date']==='' && $r['bank_rows'][0]['status']==='review' && monthlyIssue($r,'InvalidDates')['status']==='error','Invalid calendar dates remain visible as errors');
+foreach (array('0001-01-01','0202-01-31 12:36:00','0400-02-29') as $historicalDate) {
+	$r = $monthly->assemble($account,'2026-09',array(),array(monthlyNative(11,$historicalDate,'-5.00000001')));
+	checkMonthly($r['ledger']['closing'] === '-5.00000001' && $r['ledger_rows'][0]['date'] === substr($historicalDate,0,10)
+		&& monthlyIssue($r,'InvalidDates')['status'] === 'ok', 'Valid native Gregorian dates retain their original leading-zero years: ' . $historicalDate);
+}
+foreach (array('', '0000-00-00','0000-01-01','0202-02-29','0202-01-31 24:00:00') as $invalidDate) {
+	$r = $monthly->assemble($account,'2026-09',array(),array(monthlyNative(11,$invalidDate,'-5.00000001')));
+	checkMonthly($r['ledger']['closing'] === null && monthlyIssue($r,'InvalidDates')['status'] === 'error',
+		'Missing, zero-year and impossible native dates still block ledger totals: ' . $invalidDate);
+}
 $bad = monthlyBank(2,'2026-09-15','5,00','15.00');
 $r = $monthly->assemble($account,'2026-09',array($bad),array());
 checkMonthly(monthlyIssue($r,'InvalidAmounts')['status']==='error' && $r['map']['bank_close']===null,'Malformed amounts fail closed rather than changing sign or precision');

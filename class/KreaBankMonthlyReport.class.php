@@ -656,7 +656,8 @@ class KreaBankMonthlyReport
 	private function date($value)
 	{
 		$value = (string) $value;
-		if (!preg_match('/^([1-9][0-9]{3})-([0-9]{2})-([0-9]{2})(?: (?:[01][0-9]|2[0-3]):[0-5][0-9]:[0-5][0-9])?$/D', $value, $m) || !checkdate((int) $m[2], (int) $m[3], (int) $m[1])) { return ''; }
+		// Native historical dates retain four-digit years; checkdate rejects year zero.
+		if (!preg_match('/^([0-9]{4})-([0-9]{2})-([0-9]{2})(?: (?:[01][0-9]|2[0-3]):[0-5][0-9]:[0-5][0-9])?$/D', $value, $m) || !checkdate((int) $m[2], (int) $m[3], (int) $m[1])) { return ''; }
 		return substr($value, 0, 10);
 	}
 

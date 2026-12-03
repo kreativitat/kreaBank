@@ -79,6 +79,9 @@ malformed values cannot invalidate earlier months. Missing bank evidence remains
 unknown; invalid-date/amount/currency pending evidence also makes its total
 unknown. The pending-bank total is independent of the balance difference because
 ERP-only open items can exist.
+Stored evidence accepts valid four-digit Gregorian years, including native dates
+with leading zeroes, without changing the original financial record. Calendar
+validation still rejects year zero, missing dates and impossible dates/times.
 
 ```sh
 php test/test_monthly_report.php

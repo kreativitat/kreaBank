@@ -69,4 +69,15 @@ $db->query("UPDATE kbauto_bank SET rappro=1,num_releve='MONTHLY-LEGACY',note='Kr
 $r=$monthly->load(19901,'2026-09');
 $legacy=array_values(array_filter($r['bank_rows'],static function($row){return $row['id']==='legacy_native:199031';}));
 checkAuto(count($legacy)===1 && $legacy[0]['status']==='matched','Legacy native imports use the installed projection without duplicating ledger evidence');
+$db->begin();
+$db->query("INSERT INTO kbauto_bank_account(rowid,entity,ref,label,currency_code,clos,courant,rappro,fk_pays) VALUES(19903,1,'EARLY','Historical date fixture','EUR',0,1,1,1)");
+bankAuto(199041,'-5.00000001','EARLY',19903,'0202-01-31');
+$early = $monthly->load(19903,'2026-03','',true);
+checkAuto(array_column($early['balances'],'ledger')===array('-5.00000001','-5.00000001','-5.00000001')
+	&& $early['ledger_rows'][0]['date']==='0202-01-31',
+	'Owned SQL loading retains historical native years and exact annual ledger closes');
+$stored = $db->fetch_object($db->query('SELECT dateo,amount FROM kbauto_bank WHERE rowid=199041'));
+checkAuto(substr($stored->dateo,0,10)==='0202-01-31' && $stored->amount==='-5.00000001',
+	'Reporting preserves the original historical native date and amount');
+$db->rollback();
 print "OK: $checks monthly report database checks\n";
