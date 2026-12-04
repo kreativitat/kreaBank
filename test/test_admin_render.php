@@ -15,6 +15,7 @@ $user = new class {
 $langs = new class {
 	public function load($file) {}
 	public function loadLangs($files) {}
+	public function transnoentities($key, ...$values) { return $this->trans($key, ...$values); }
 	public function trans($key, ...$values) {
 		if (($GLOBALS['adminFixtureLocale'] ?? '') === '') { return $key; }
 		$labels = array();

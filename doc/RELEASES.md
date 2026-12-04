@@ -1,5 +1,10 @@
 # Changelog
 
+## 1.21.7 — 2026-12-04
+
+- Render automatic-rule test results with native translations escaped once, preserving accents and literal rule names.
+- Use dedicated active/inactive rule labels so native document-status translations cannot mislabel enabled rules.
+
 ## 1.21.6 — 2026-12-04
 
 - Configure automatic settlement recognition in company settings: add, edit, disable, remove and test exact descriptions, regular expressions, exclusions and settlement identity groups.

@@ -81,7 +81,7 @@ try {
 	catch (InvalidArgumentException $error) { print '<p class="error">' . $langs->trans('KreaBankReceiptConfigError') . '</p>'; }
 	if ($rawRules === '') { print '<p class="warning">' . $langs->trans('KreaBankReceiptRulesSetup') . '</p>'; }
 	if ($draft !== null) { $rules = $draft['rules']; print '<p class="opacitymedium">' . $langs->trans('KreaBankReceiptUnsaved') . '</p>'; }
-	if ($ruleTest !== null) { print '<p role="status">' . ($ruleTest === false ? $langs->trans('KreaBankReceiptNoMatch') : $langs->trans('KreaBankReceiptTestMatch', dol_escape_htmltag($ruleTest['rule_name']), dol_escape_htmltag($ruleTest['identity'] ?: $langs->trans('KreaBankReceiptProviderRequired')))) . '</p>'; }
+	if ($ruleTest !== null) { print '<p role="status">' . kreabankReceiptRuleTestResult($ruleTest, $langs) . '</p>'; }
 	$mode = $draft !== null ? $draft['mode'] : ($saved['KREABANK_AUTO_NATIVE_MODE'] ?? 'off');
 	$selected = $draft !== null ? array_map('intval', (array) $draft['accounts']) : array_map('intval', explode(',', ($saved['KREABANK_AUTO_NATIVE_ACCOUNTS'] ?? '')));
 	$accounts = $automation->accounts();

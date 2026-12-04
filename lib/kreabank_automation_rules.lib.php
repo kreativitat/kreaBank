@@ -29,11 +29,11 @@ function kreabankReceiptRulesEditor(array $rules, $langs)
 		$id = 'receipt_rule_' . (int) $index;
 		$html .= '<details class="kb-receipt-rule marginbottomonly"' . (empty($rule['name']) ? ' open' : '') . '><summary>'
 			. dol_escape_htmltag($rule['name'] ?: $langs->trans('KreaBankReceiptRuleNew')) . ' — '
-			. $langs->trans(!empty($rule['enabled']) ? 'Enabled' : 'Disabled') . '</summary>';
+			. $langs->trans(!empty($rule['enabled']) ? 'KreaBankReceiptRuleEnabled' : 'KreaBankReceiptRuleDisabled') . '</summary>';
 		$html .= '<input type="hidden" name="' . $prefix . '[id]" value="' . dol_escape_htmltag($rule['id'] ?? '') . '">';
 		$html .= '<div class="div-table-responsive"><table class="border centpercent"><tbody>';
 		$html .= '<tr><td class="titlefield"><label for="' . $id . '_name">' . $langs->trans('Name') . '</label></td><td><input class="flat minwidth200" id="' . $id . '_name" name="' . $prefix . '[name]" value="' . dol_escape_htmltag($rule['name'] ?? '') . '" maxlength="120" style="max-width:100%"></td></tr>';
-		$html .= '<tr><td><label for="' . $id . '_enabled">' . $langs->trans('Enabled') . '</label></td><td><input type="checkbox" id="' . $id . '_enabled" name="' . $prefix . '[enabled]" value="1"' . (!empty($rule['enabled']) ? ' checked' : '') . '></td></tr>';
+		$html .= '<tr><td><label for="' . $id . '_enabled">' . $langs->trans('KreaBankReceiptRuleEnabled') . '</label></td><td><input type="checkbox" id="' . $id . '_enabled" name="' . $prefix . '[enabled]" value="1"' . (!empty($rule['enabled']) ? ' checked' : '') . '></td></tr>';
 		foreach (array('match_type'=>array('KreaBankReceiptMatchType', array('exact'=>'KreaBankReceiptExact','regex'=>'KreaBankReceiptRegex')),
 			'identity_mode'=>array('KreaBankReceiptIdentityMode', array('provider'=>'KreaBankReceiptProviderIdentity','captures'=>'KreaBankReceiptCaptureIdentity'))) as $field => $definition) {
 			$html .= '<tr><td><label for="' . $id . '_' . $field . '">' . $langs->trans($definition[0]) . '</label></td><td><select class="flat" style="max-width:100%" id="' . $id . '_' . $field . '" name="' . $prefix . '[' . $field . ']">';
@@ -53,4 +53,12 @@ function kreabankReceiptRulesEditor(array $rules, $langs)
 	$html .= '<p><label for="receipt_test">' . $langs->trans('KreaBankReceiptTestDescription') . '</label><br><input type="text" class="flat centpercent" style="box-sizing:border-box" id="receipt_test" name="receipt_test" maxlength="2000" value="' . dol_escape_htmltag(GETPOST('receipt_test', 'none', 2, null, null, 1)) . '"></p>';
 	$html .= '<p><button class="button" type="submit" name="action" value="test_rules" formnovalidate>' . $langs->trans('KreaBankReceiptTest') . '</button> <span class="opacitymedium">' . $langs->trans('KreaBankReceiptTestHelp') . '</span></p>';
 	return $html;
+}
+
+/** Escape the complete plain-text result once, preserving native translated accents and literal rule evidence. */
+function kreabankReceiptRuleTestResult($match, $langs)
+{
+	if ($match === false) { return $langs->trans('KreaBankReceiptNoMatch'); }
+	$identity = $match['identity'] !== '' ? $match['identity'] : $langs->transnoentities('KreaBankReceiptProviderRequired');
+	return dol_escape_htmltag($langs->transnoentities('KreaBankReceiptTestMatch', $match['rule_name'], $identity));
 }

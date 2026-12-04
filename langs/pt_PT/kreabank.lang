@@ -1068,3 +1068,6 @@ KreaBankReceiptTestMatch=Regra correspondente: %s. Identificação: %s.
 KreaBankReceiptProviderRequired=é necessária uma referência do fornecedor verificada
 KreaBankReceiptConfigError=Verifique a configuração das regras de recebimentos automáticos.
 KreaBankReceiptRuleColumn=Regra automática
+
+KreaBankReceiptRuleEnabled=Ativa
+KreaBankReceiptRuleDisabled=Inativa

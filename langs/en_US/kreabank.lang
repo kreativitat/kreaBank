@@ -1068,3 +1068,6 @@ KreaBankReceiptTestMatch=Matched rule: %s. Identity: %s.
 KreaBankReceiptProviderRequired=verified provider reference required
 KreaBankReceiptConfigError=Check the automatic receipt rule configuration.
 KreaBankReceiptRuleColumn=Automatic rule
+
+KreaBankReceiptRuleEnabled=Enabled
+KreaBankReceiptRuleDisabled=Disabled
