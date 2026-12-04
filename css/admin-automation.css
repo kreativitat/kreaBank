@@ -16,10 +16,10 @@
 	.kb-receipt-rule .div-table-responsive {
 		overflow: visible;
 	}
-	.kb-receipt-rule table.border,
-	.kb-receipt-rule table.border tbody,
-	.kb-receipt-rule table.border tr,
-	.kb-receipt-rule table.border td {
+	#id-right .kb-receipt-rule table.border,
+	#id-right .kb-receipt-rule table.border tbody,
+	#id-right .kb-receipt-rule table.border tr,
+	#id-right .kb-receipt-rule table.border td {
 		display: block;
 		height: auto !important;
 		min-height: 0 !important;

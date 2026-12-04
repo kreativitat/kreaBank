@@ -1,5 +1,9 @@
 # Changelog
 
+## 1.21.8 — 2026-12-04
+
+- Keep automatic-rule fields stacked and readable on mobile within the native Dolibarr settings shell, overriding its fixed table-row heights only inside this editor.
+
 ## 1.21.7 — 2026-12-04
 
 - Render automatic-rule test results with native translations escaped once, preserving accents and literal rule names.
