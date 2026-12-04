@@ -3,6 +3,7 @@
  * SPDX-License-Identifier: GPL-3.0-or-later
  */
 require_once __DIR__ . '/KreaBankService.class.php';
+require_once __DIR__ . '/KreaBankAutomaticReceiptRules.class.php';
 
 /** Company-scoped scheduling only; matching and writes stay in KreaBankService. */
 class KreaBankAutoReconcile
@@ -13,6 +14,7 @@ class KreaBankAutoReconcile
 	public $error = '';
 	public $errors = array();
 	private $companyLock;
+	private $receiptRulesStatus = 'disabled';
 
 	public function __construct($db)
 	{
@@ -23,7 +25,7 @@ class KreaBankAutoReconcile
 
 	public function setting($suffix, $default = '')
 	{
-		if (!in_array($suffix, array('MODE', 'ACCOUNTS', 'CURSOR', 'PRIORITY_CURSOR', 'PAIRS_ENABLED', 'OWN_TRANSFERS_ENABLED', 'TPA_ENABLED', 'TPA_PAYMENT_MODE'), true)) {
+		if (!in_array($suffix, array('MODE', 'ACCOUNTS', 'CURSOR', 'PRIORITY_CURSOR', 'PAIRS_ENABLED', 'OWN_TRANSFERS_ENABLED', 'TPA_ENABLED', 'TPA_PAYMENT_MODE', 'RECEIPT_RULES'), true)) {
 			throw new Exception('Invalid automatic reconciliation setting');
 		}
 		$rows = $this->rows('SELECT value FROM ' . $this->db->prefix() . 'const WHERE entity=' . $this->entity
@@ -38,9 +40,11 @@ class KreaBankAutoReconcile
 	}
 
 	/** Saving configuration also installs/updates exactly one native job for this company. */
-	public function configure($actor, $mode, $accountIds, $pairedTransfers = false, $tpaReceipts = false, $tpaPaymentMode = null, $ownTransfers = null)
+	public function configure($actor, $mode, $accountIds, $pairedTransfers = false, $tpaReceipts = false, $tpaPaymentMode = null, $ownTransfers = null, $receiptRules = null, $revision = null)
 	{
 		$this->assertActor($actor, true);
+		$receiptRules = $receiptRules === null ? KreaBankAutomaticReceiptRules::decode($this->setting('RECEIPT_RULES')) : KreaBankAutomaticReceiptRules::normalize($receiptRules);
+		$rulesJson = KreaBankAutomaticReceiptRules::encode($receiptRules);
 		$ownTransfers = $ownTransfers === null ? $this->setting('OWN_TRANSFERS_ENABLED', '0') === '1' : (bool) $ownTransfers;
 		$tpaPaymentMode = $tpaPaymentMode === null ? $this->setting('TPA_PAYMENT_MODE') : (string) $tpaPaymentMode;
 		if ($tpaReceipts && !array_key_exists($tpaPaymentMode, KreaBankNativeBankAdapter::activePaymentModes($this->db))) {
@@ -63,6 +67,10 @@ class KreaBankAutoReconcile
 				throw new Exception('Cannot start automatic reconciliation configuration');
 			}
 			try {
+				if ($revision !== null && (!is_string($revision) || !hash_equals($this->configurationRevision(true), $revision))) {
+					throw new InvalidArgumentException('Settings changed in another session. Reload before saving.');
+				}
+				$this->saveSetting('RECEIPT_RULES', $rulesJson);
 				$this->saveSetting('MODE', $mode);
 				$this->saveSetting('ACCOUNTS', implode(',', $ids));
 				$this->saveSetting('CURSOR', '0');
@@ -71,6 +79,9 @@ class KreaBankAutoReconcile
 				$this->saveSetting('OWN_TRANSFERS_ENABLED', $ownTransfers ? '1' : '0');
 				$this->saveSetting('TPA_ENABLED', $tpaReceipts ? '1' : '0');
 				$this->saveSetting('TPA_PAYMENT_MODE', $tpaPaymentMode);
+				if ($this->setting('RECEIPT_RULES') !== $rulesJson) {
+					throw new Exception('Receipt rule storage readback differs; configuration was rolled back');
+				}
 				$jobs = $this->rows('SELECT rowid FROM ' . $this->db->prefix() . 'cronjob WHERE entity=' . $this->entity
 					. " AND objectname='KreaBankAutoReconcile' AND methodename='run'");
 				if (count($jobs) > 1) {
@@ -162,6 +173,7 @@ class KreaBankAutoReconcile
 			$ordinaryRows = $this->rows($sql);
 			$rows = array_merge($priority['rows'], $ordinaryRows);
 			$result = array('status' => $preview || $mode !== 'enabled' ? 'preview' : 'completed',
+				'receipt_rules_status' => $this->receiptRulesStatus,
 				'scanned' => 0, 'eligible' => 0, 'reconciled' => 0, 'failed' => 0, 'matches' => array(), 'errors' => array(), 'review_required' => 0, 'account_reviews' => array());
 			$previewedPairs = array();
 			$priorityProcessed = 0;
@@ -218,7 +230,7 @@ class KreaBankAutoReconcile
 								$tpa = $service->getAutomaticTpaSuggestion($lineId, $ids);
 								if ($tpa) {
 									$result['eligible']++;
-									$result['matches'][] = array('statement_line_id' => $lineId, 'bank_line_id' => (int)$tpa['bank_line_id'], 'score' => null, 'tpa_receipt' => true);
+									$result['matches'][] = array('statement_line_id' => $lineId, 'bank_line_id' => (int)$tpa['bank_line_id'], 'score' => null, 'tpa_receipt' => true, 'receipt_rule_id'=>$tpa['rule_id'], 'receipt_rule_name'=>$tpa['rule']['name']);
 									if (!$preview && $mode === 'enabled' && $service->reconcileAutomaticTpaReceipt($lineId, $ids)) { $result['reconciled']++; }
 								}
 							}
@@ -250,10 +262,19 @@ class KreaBankAutoReconcile
 	/** A reserved bounded lane prevents proven receipt/transfer types waiting behind the full expense queue. */
 	private function priorityRows($ids, $ownTransfers, $tpaReceipts, $cursor)
 	{
+		$this->receiptRulesStatus = 'disabled';
 		if (!$ownTransfers && !$tpaReceipts) { return array('rows'=>array(),'cursor'=>0); }
 		$p=$this->db->prefix(); $types=array();
-		if ($tpaReceipts) { $types[]="(l.amount>0 AND (l.description LIKE '%TPA%' OR l.description LIKE '%UNICRE%'))"; }
-		if ($ownTransfers) { $types[]="(l.description REGEXP '^(TRF|TRANSF|TRANSFER)')"; }
+		$rules = array();
+		if ($tpaReceipts) {
+			try {
+				$rules = KreaBankAutomaticReceiptRules::decode($this->setting('RECEIPT_RULES'));
+				$this->receiptRulesStatus = $rules ? 'configured' : 'no_rules';
+			} catch (InvalidArgumentException $error) { $this->receiptRulesStatus = 'invalid_rules'; }
+		}
+		if ($rules) { $types[] = '(l.amount>0)'; }
+		if ($ownTransfers) { $types[] = '(l.amount<>0)'; }
+		if (!$types) { return array('rows'=>array(),'cursor'=>0); }
 		$rows=$this->rows("SELECT l.rowid,l.amount,l.direction,l.description,l.counterparty_iban FROM {$p}kreabank_statement_line l"
 			." JOIN {$p}kreabank_statement s ON s.rowid=l.fk_statement AND s.entity=l.entity JOIN {$p}bank_account ba ON ba.rowid=s.bank_account_id AND ba.entity=l.entity"
 			.' WHERE l.entity='.$this->entity.' AND l.status=0 AND l.rowid>'.(int)$cursor.' AND ba.rowid IN ('.implode(',',$ids).')'
@@ -263,11 +284,29 @@ class KreaBankAutoReconcile
 		foreach ($rows as $row) {
 			$cursor=(int)$row->rowid;
 			$isReceipt=$tpaReceipts && KreaBankDecimal::compare((string)$row->amount,'0')>0
-				&& (KreaBankMatcher::tpaSettlementIdentity($row->description)!=='' || preg_match('/^TRF CRED SEPA\+ DE UNICRE S\.A\.$/iD',trim($row->description)));
+				&& KreaBankAutomaticReceiptRules::match($row->description, $rules) !== null;
 			if ($isReceipt || ($ownTransfers && KreaBankOwnTransferEvidence::ownedIdentity((array)$row,$company,(string)$row->counterparty_iban)!=='')) { $selected[]=$row; }
 			if (count($selected)>=10) { break; }
 		}
 		return array('rows'=>$selected,'cursor'=>$cursor);
+	}
+
+	/** Optimistic revision excludes the runner's independently advancing cursors. */
+	public function configurationSnapshot($lock = false)
+	{
+		$values = array();
+		foreach ($this->rows('SELECT name,value FROM ' . $this->db->prefix() . 'const WHERE entity=' . $this->entity
+			. " AND name IN ('KREABANK_AUTO_NATIVE_MODE','KREABANK_AUTO_NATIVE_ACCOUNTS','KREABANK_AUTO_NATIVE_PAIRS_ENABLED','KREABANK_AUTO_NATIVE_OWN_TRANSFERS_ENABLED','KREABANK_AUTO_NATIVE_TPA_ENABLED','KREABANK_AUTO_NATIVE_TPA_PAYMENT_MODE','KREABANK_AUTO_NATIVE_RECEIPT_RULES') ORDER BY name"
+			. ($lock ? ' FOR UPDATE' : '')) as $row) {
+			$values[$row->name] = $row->value;
+		}
+		ksort($values);
+		return array('values'=>$values, 'revision'=>hash('sha256', json_encode($values)));
+	}
+
+	public function configurationRevision($lock = false)
+	{
+		return $this->configurationSnapshot($lock)['revision'];
 	}
 
 	private function assertActor($actor, $admin = false)

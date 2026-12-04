@@ -583,11 +583,11 @@ KreaBankPairEmpty=Ainda não existem pares de contas configurados.
 
 KreaBankSortList=Ordenar lista
 
-KreaBankTpaEnable=Criar e conciliar automaticamente recebimentos de terminais de pagamento (TPA)
-KreaBankTpaHelp=Para fechos TPA positivos reconhecidos nas contas selecionadas da empresa, reutiliza uma correspondência comprovada ou cria um recebimento bancário com o modo de pagamento selecionado. Movimentos ou identificadores de fecho em conflito ficam pendentes. Regista apenas o recebimento bancário; não cria faturas nem pagamentos de faturas.
+KreaBankTpaEnable=Criar e conciliar automaticamente recebimentos com as regras guardadas
+KreaBankTpaHelp=Para fechos positivos que correspondam a uma regra guardada nas contas selecionadas da empresa, reutiliza um recebimento comprovado ou cria um recebimento bancário com o modo de pagamento selecionado. Movimentos ou identificadores em conflito ficam pendentes. Regista apenas o recebimento bancário; não cria faturas nem pagamentos de faturas.
 KreaBankTpaNewReceipt=Criar recebimento de TPA
 
-KreaBankTpaPaymentMode=Modo de pagamento dos recebimentos de TPA (obrigatório)
+KreaBankTpaPaymentMode=Modo de pagamento dos recebimentos automáticos (obrigatório)
 KreaBankLedgerBalance=Saldo Dolibarr
 
 KreaBankAccountReviewTitle=Verifique a conta bancária do pagamento
@@ -1040,3 +1040,31 @@ KreaBankUberSettlementDone=O recebimento bancário Uber foi reconciliado e assoc
 KreaBankUberReviewUnavailable=Não é possível aprovar esta transferência com os comprovativos atuais. Verifique a associação das contas, as transferências internas existentes e as associações no KreaEats; depois, abra uma nova revisão.
 KreaBankUberReviewRequired=Sugestão de transferência · exige revisão manual
 KreaBankUberHistoryType=Transferência Uber revista
+
+# Configurable automatic settlement recognition
+KreaBankReceiptRules=Regras de recebimentos automáticos
+KreaBankReceiptRulesHelp=Adicione, edite, desative ou remova as regras de descrição usadas nos recebimentos automáticos desta empresa. Cada origem tem de corresponder a uma única regra ativa. Guarde para aplicar as alterações.
+KreaBankReceiptRulesEmpty=Não existem regras de recebimentos configuradas. A criação automática de recebimentos está suspensa.
+KreaBankReceiptRulesSetup=Reveja e guarde as regras iniciais propostas antes de continuar os recebimentos automáticos. São exemplos editáveis; nenhuma regra fica ativa antes de guardar.
+KreaBankReceiptUnsaved=As alterações às regras ainda não foram guardadas. Adicionar, remover e testar apenas atualiza este formulário.
+KreaBankReceiptRuleNew=Nova regra de recebimento
+KreaBankReceiptMatchType=Correspondência da descrição
+KreaBankReceiptExact=Descrição exata
+KreaBankReceiptRegex=Expressão regular
+KreaBankReceiptIdentityMode=Identificação do fecho
+KreaBankReceiptProviderIdentity=Transação do fornecedor verificada
+KreaBankReceiptCaptureIdentity=Identificadores extraídos da descrição
+KreaBankReceiptPattern=Padrão da descrição
+KreaBankReceiptExclude=Padrão de exclusão da descrição
+KreaBankReceiptGroups=Grupos de captura da identificação
+KreaBankReceiptPatternHelp=As expressões regulares começam por ^ e não têm delimitadores; a correspondência ignora maiúsculas e espaços repetidos. Indique os números dos grupos separados por vírgulas, por exemplo 1,2. As regras de fornecedor exigem a transação original verificada da ligação bancária. As exclusões também protegem a verificação de movimentos existentes.
+KreaBankReceiptAdd=Adicionar regra
+KreaBankReceiptTemplates=Adicionar exemplos iniciais
+KreaBankReceiptTestDescription=Exemplo de descrição bancária
+KreaBankReceiptTest=Testar regras atuais
+KreaBankReceiptTestHelp=Testa este formulário sem guardar nem criar movimentos. Verifica apenas o reconhecimento; a elegibilidade financeira é verificada em Pré-visualizar correspondências.
+KreaBankReceiptNoMatch=Nenhuma regra ativa correspondeu de forma única. Verifique o padrão, as exclusões e a possível sobreposição de regras.
+KreaBankReceiptTestMatch=Regra correspondente: %s. Identificação: %s.
+KreaBankReceiptProviderRequired=é necessária uma referência do fornecedor verificada
+KreaBankReceiptConfigError=Verifique a configuração das regras de recebimentos automáticos.
+KreaBankReceiptRuleColumn=Regra automática

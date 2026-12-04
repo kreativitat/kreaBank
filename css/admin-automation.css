@@ -1,0 +1,39 @@
+/* Native settings form adaptations, scoped to the receipt-rule editor. */
+.kb-receipt-rule summary {
+	cursor: pointer;
+	padding: 0.75em 0;
+}
+.kb-receipt-rule table {
+	table-layout: fixed;
+}
+.kb-receipt-rule td {
+	overflow-wrap: anywhere;
+}
+.kb-receipt-rule .titlefield {
+	width: 28%;
+}
+@media (max-width: 600px) {
+	.kb-receipt-rule .div-table-responsive {
+		overflow: visible;
+	}
+	.kb-receipt-rule table.border,
+	.kb-receipt-rule table.border tbody,
+	.kb-receipt-rule table.border tr,
+	.kb-receipt-rule table.border td {
+		display: block;
+		height: auto !important;
+		min-height: 0 !important;
+		box-sizing: border-box;
+		width: 100% !important;
+	}
+	.kb-receipt-rule td:first-child {
+		padding-bottom: 0.25em;
+	}
+	.kb-receipt-rule input[type="text"],
+	.kb-receipt-rule select {
+		box-sizing: border-box;
+		min-width: 0 !important;
+		max-width: 100%;
+		width: 100%;
+	}
+}

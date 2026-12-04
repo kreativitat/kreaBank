@@ -1,4 +1,55 @@
-# Automatic TPA settlement receipts
+# Automatic settlement receipts
+
+## Company-configurable rules (1.21.6)
+
+Open **KreaBank setup → Automatic reconciliation**. The **Automatic settlement
+rules** editor is company-specific. Add, edit, disable or remove rules, then save.
+Each rule has a name, enabled state, an exact description or regular expression,
+an optional exclusion expression, and either captured settlement identifiers or
+a verified provider transaction identity. All expressions ignore case and normalize
+repeated whitespace. Expressions have no delimiters and start with `^`; capture
+numbers are comma-separated and preserve printed leading zeroes.
+
+UNICRE and the two FECHO TPA formats below are **editable starting examples**.
+They are offered on first setup and by **Add starting examples**; no recognizer
+is implicitly active in execution. After upgrading an existing installation,
+review and save these proposed rules once before automatic receipts resume.
+Missing, invalid, empty or fully disabled rule configuration creates no receipts;
+ordinary existing-movement matching and transfer settings remain available.
+Saving rules does not independently enable automation: the existing company mode,
+selected accounts and receipt option still apply. The selected native payment mode
+is required when receipt automation is enabled.
+
+**Test current rules** checks the unsaved form against one sample description
+without saving, creating records or advancing cursors. It does not confirm financial
+eligibility. **Preview matches** uses saved configuration and all existing financial
+checks; it never creates records or advances cursors. Receipt previews name the
+matched rule. Overlapping enabled rules remain manual, with no first-rule priority.
+
+Rules are versioned JSON in the entity-owned native constant
+`KREABANK_AUTO_NATIVE_RECEIPT_RULES`. Saves use the existing company runner lock,
+a displayed configuration revision, one transaction and exact storage readback.
+Limits: 30 rules, 1,000 UTF-8 bytes per pattern, 2,000 bytes per bank description,
+60,000 bytes of encoded configuration and bounded PCRE work. Invalid configuration
+is visible in setup/scheduler output and never becomes fallback matching data.
+
+Every posted receipt audit retains its exact rule snapshot, ID and hash, plus its
+settlement identity. Historical claims remain reviewable after rule changes;
+unknown or conflicting equal-amount evidence blocks automatic creation. Provider
+rules always require the original persisted Fintable transaction and matching
+normalized descriptions, hash, UID, bank reference, amount, date and currency.
+Configurable patterns do not relax these financial invariants or authorize debits,
+invoice payments, sales postings or duplicate bank movements.
+
+No new table, job or host scheduler is introduced. Deploy the new receipt-rule
+class and editor helper together with the service trait, runner, matcher, admin
+page, `css/admin-automation.css`, translations and version files. Rollback source does not reverse receipts;
+preserve the new native constant and audits. UI reference: native Dolibarr 24
+`admin/tools/ui/content/tables.php` and the existing `admin/pairs.php` settings
+forms (native shell, tabs, responsive border tables and buttons).
+
+The legacy behavior and guard details below describe the supplied starting rules;
+administrators can change or remove their descriptions and exclusions.
 
 Available in 1.15.4 under **KreaBank setup → Automatic reconciliation**. Enable
 **Automatically create and reconcile card-terminal settlement receipts (TPA)**

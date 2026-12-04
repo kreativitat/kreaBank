@@ -583,11 +583,11 @@ KreaBankPairEmpty=No account pairs configured.
 
 KreaBankSortList=Sort list
 
-KreaBankTpaEnable=Automatically create and reconcile card-terminal settlement receipts (TPA)
-KreaBankTpaHelp=For recognized positive FECHO TPA settlements in selected company-owned accounts, reuse a proven existing match or create a native card receipt using the selected payment mode. Conflicting ledger entries or settlement identities remain pending. This records the bank receipt only; it creates no sales invoice or invoice payment.
+KreaBankTpaEnable=Automatically create and reconcile settlement receipts using saved rules
+KreaBankTpaHelp=For positive settlements matching one saved rule in selected company-owned accounts, reuse a proven existing receipt or create a native receipt with the selected payment mode. Conflicting movements or identities stay pending. This records the bank receipt only; it creates no sales invoice or invoice payment.
 KreaBankTpaNewReceipt=Create card-terminal receipt
 
-KreaBankTpaPaymentMode=Payment mode for TPA receipts (required)
+KreaBankTpaPaymentMode=Payment mode for automatic receipts (required)
 KreaBankLedgerBalance=Dolibarr balance
 
 KreaBankAccountReviewTitle=Verify the payment bank account
@@ -1040,3 +1040,31 @@ KreaBankUberSettlementDone=The Uber bank receipt was reconciled and associated w
 KreaBankUberReviewUnavailable=This settlement cannot be approved from the current evidence. Check the account mapping, existing transfers and payout associations, then open a fresh review.
 KreaBankUberReviewRequired=Payout advice · manual review required
 KreaBankUberHistoryType=Reviewed Uber settlement
+
+# Configurable automatic settlement recognition
+KreaBankReceiptRules=Automatic settlement rules
+KreaBankReceiptRulesHelp=Add, edit, disable or remove the description rules used for automatic receipts in this company. Every source must match exactly one enabled rule. Save to apply your changes.
+KreaBankReceiptRulesEmpty=No receipt rules are configured. Automatic receipt creation is paused.
+KreaBankReceiptRulesSetup=Review and save the proposed starting rules before automatic receipts can continue. They are editable examples; no rule is active until saved.
+KreaBankReceiptUnsaved=Rule changes are not saved yet. Add, remove and test actions only update this form.
+KreaBankReceiptRuleNew=New receipt rule
+KreaBankReceiptMatchType=Description matching
+KreaBankReceiptExact=Exact description
+KreaBankReceiptRegex=Regular expression
+KreaBankReceiptIdentityMode=Settlement identity
+KreaBankReceiptProviderIdentity=Verified provider transaction
+KreaBankReceiptCaptureIdentity=Identifiers captured from description
+KreaBankReceiptPattern=Description pattern
+KreaBankReceiptExclude=Excluded description pattern
+KreaBankReceiptGroups=Identity capture groups
+KreaBankReceiptPatternHelp=Regular expressions start with ^ and have no delimiters; matching ignores case and repeated spaces. Enter identity group numbers separated by commas, for example 1,2. Provider rules require the original verified bank-feed transaction. Exclusions also protect existing movement checks.
+KreaBankReceiptAdd=Add rule
+KreaBankReceiptTemplates=Add starting examples
+KreaBankReceiptTestDescription=Sample bank description
+KreaBankReceiptTest=Test current rules
+KreaBankReceiptTestHelp=Tests this form without saving or creating a movement. It checks recognition only; financial eligibility is checked by Preview matches.
+KreaBankReceiptNoMatch=No unique enabled rule matched. Check the pattern, exclusions and possible overlapping rules.
+KreaBankReceiptTestMatch=Matched rule: %s. Identity: %s.
+KreaBankReceiptProviderRequired=verified provider reference required
+KreaBankReceiptConfigError=Check the automatic receipt rule configuration.
+KreaBankReceiptRuleColumn=Automatic rule

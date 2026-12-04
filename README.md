@@ -90,7 +90,9 @@ can be selected by mouse or keyboard, and new text remains editable.
   [Fintable](doc/FINTABLE.md).
 - Optional, explicitly configured automatic reconciliation handles safe existing
   movements. Restricted/main account pairs and TPA receipts have separate opt-in
-  settings and checks. See [automation](doc/AUTOMATIC_RECONCILIATION.md),
+  settings and checks. Automatic settlement descriptions, exclusions and identity
+  patterns are editable per company under **KreaBank setup → Automatic
+  reconciliation**, including the UNICRE and FECHO TPA starting examples. See [automation](doc/AUTOMATIC_RECONCILIATION.md),
   [account pairs](doc/ACCOUNT_PAIRS.md) and [TPA receipts](doc/TPA_RECEIPTS.md).
 
 ## Data and permissions

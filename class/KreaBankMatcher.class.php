@@ -45,15 +45,11 @@ class KreaBankMatcher
 	}
 
 	/** Recognize complete terminal/settlement identities, never the generic word TPA alone. */
-	public static function tpaSettlementIdentity($description)
+	public static function tpaSettlementIdentity($description, array $rules = array())
 	{
-		$text = trim((string) preg_replace('/\s+/u', ' ', (string) $description));
-		if (preg_match('/\b(?:ESTORNO|DEVOLU[CÇ][AÃ]O|COMISS[AÃ]O|CANCELAMENTO|REFUND|CHARGEBACK)\b/iu', $text)) { return ''; }
-		if (!preg_match('/^FECHO TPA (?:([0-9]{5,12})\/([0-9]{5,12})\/([0-9]{1,6})|([0-9]{5,12}) PER[IÍ]ODO N[.º°]? ?([0-9]{1,6}))(?= |$)/iu', $text, $match)) {
-			return '';
-		}
-		$parts = !empty($match[1]) ? array_slice($match, 1, 3) : array_slice($match, 4, 2);
-		return implode('/', $parts);
+		require_once __DIR__ . '/KreaBankAutomaticReceiptRules.class.php';
+		$descriptor = KreaBankAutomaticReceiptRules::match($description, $rules);
+		return ($descriptor['kind'] ?? '') === 'terminal' ? $descriptor['identity'] : '';
 	}
 
 	/**

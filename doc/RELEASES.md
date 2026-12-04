@@ -1,5 +1,11 @@
 # Changelog
 
+## 1.21.6 — 2026-12-04
+
+- Configure automatic settlement recognition in company settings: add, edit, disable, remove and test exact descriptions, regular expressions, exclusions and settlement identity groups.
+- Provide UNICRE and FECHO TPA as editable starting examples; execution and priority scans use saved rules only. Review and save the proposed rules once after upgrade to resume automatic receipts. Existing-movement matching and transfer settings are unchanged.
+- Reject overlapping rules and stale settings; retain rule snapshots in receipt audits and preserve provider provenance, duplicate guards, ownership, permissions and atomic native posting.
+
 ## 1.21.5 — 2026-12-03
 
 - Preserve valid historical native dates with leading-zero years in monthly reports, including their exact ledger totals and confirmed opening checks. Missing, zero-year and impossible dates remain unavailable.

@@ -3,18 +3,17 @@
  * SPDX-License-Identifier: GPL-3.0-or-later
  */
 require_once __DIR__ . '/KreaBankDecimal.class.php';
+require_once __DIR__ . '/KreaBankAutomaticReceiptRules.class.php';
 
 /** Positive settlement receipts only; the service owns transactions and native persistence. */
 trait KreaBankAutomaticTpaTrait
 {
-	/** Exact bank descriptors, rather than a merchant-name substring, identify the settlement type. */
-	protected static function automaticTpaDescriptor($description)
+	/** Current company rules are refreshed with the settings on every suggestion, including locked execution. */
+	private $automaticReceiptRules = array();
+
+	protected static function automaticTpaDescriptor($description, array $rules, $includeDisabled = false, $native = false)
 	{
-		$identity = KreaBankMatcher::tpaSettlementIdentity($description);
-		if ($identity !== '') { return array('kind'=>'terminal', 'identity'=>$identity); }
-		$text = trim((string) preg_replace('/\s+/u', ' ', (string) $description));
-		return preg_match('/^TRF CRED SEPA\+ DE UNICRE S\.A\.$/iD', $text)
-			? array('kind'=>'unicre', 'identity'=>'') : null;
+		return KreaBankAutomaticReceiptRules::match($description, $rules, $includeDisabled, $native);
 	}
 
 	/** Terminal counters can repeat: only the same exact signed amount identifies a competing credit. */
@@ -33,10 +32,13 @@ trait KreaBankAutomaticTpaTrait
 		$p = $this->db->prefix(); $suffix = $lock ? ' FOR UPDATE' : '';
 		$settings = array();
 		foreach ($this->transferRows("SELECT name,value FROM {$p}const WHERE entity=" . $this->entity
-			. " AND name IN ('KREABANK_AUTO_NATIVE_TPA_ENABLED','KREABANK_AUTO_NATIVE_ACCOUNTS','KREABANK_AUTO_NATIVE_TPA_PAYMENT_MODE')" . $suffix) as $setting) {
+			. " AND name IN ('KREABANK_AUTO_NATIVE_TPA_ENABLED','KREABANK_AUTO_NATIVE_ACCOUNTS','KREABANK_AUTO_NATIVE_TPA_PAYMENT_MODE','KREABANK_AUTO_NATIVE_RECEIPT_RULES')" . $suffix) as $setting) {
 			$settings[$setting->name] = $setting->value;
 		}
 		if (($settings['KREABANK_AUTO_NATIVE_TPA_ENABLED'] ?? '') !== '1') { return null; }
+		try { $this->automaticReceiptRules = KreaBankAutomaticReceiptRules::decode($settings['KREABANK_AUTO_NATIVE_RECEIPT_RULES'] ?? ''); }
+		catch (InvalidArgumentException $error) { return null; }
+		if (!$this->automaticReceiptRules) { return null; }
 		$paymentMode = (string) ($settings['KREABANK_AUTO_NATIVE_TPA_PAYMENT_MODE'] ?? '');
 		if (!array_key_exists($paymentMode, KreaBankNativeBankAdapter::activePaymentModes($this->db, $lock))) { return null; }
 		$selected = array_intersect(array_map('intval', (array) $accountIds), array_map('intval', explode(',', $settings['KREABANK_AUTO_NATIVE_ACCOUNTS'] ?? '')));
@@ -47,20 +49,20 @@ trait KreaBankAutomaticTpaTrait
 			|| (string) $raw->currency !== (string) $conf->currency || (string) $raw->statement_currency !== (string) $raw->currency) { return null; }
 		if (!empty($raw->value_date) && (!preg_match('/^([0-9]{4})-([0-9]{2})-([0-9]{2})$/D', $raw->value_date, $parts)
 			|| !checkdate((int) $parts[2], (int) $parts[3], (int) $parts[1]))) { return null; }
-		$settlement = self::automaticTpaDescriptor($raw->description);
+		$settlement = self::automaticTpaDescriptor($raw->description, $this->automaticReceiptRules);
 		if (!$settlement || (new KreaBankAccountPairs($this->db, $this->entity))->mainAccount((int) $raw->bank_account_id)) { return null; }
 		$provider = array();
-		if ($settlement['kind'] === 'unicre') {
-			$provider = $this->automaticTpaProviderEvidence($raw, $lock);
+		if ($settlement['kind'] === 'provider') {
+			$provider = $this->automaticTpaProviderEvidence($raw, $lock, $settlement);
 			if (!$provider) { return null; }
-			$settlement['identity'] = 'unicre:' . hash('sha256', (string) $raw->bank_reference);
+			$settlement['identity'] = KreaBankAutomaticReceiptRules::identity($settlement, (string) $raw->bank_reference);
 		}
 		$identity = $settlement['identity']; $account = (int) $raw->bank_account_id;
 		$tolerance = max(0, min(31, (int) getDolGlobalInt('KREABANK_AUTOMATCH_DATE_TOLERANCE', 3)));
 		$range = $this->resolveOpenDocumentsDateRange($raw->operation_date, $tolerance);
 		$end = gmdate('Y-m-d', strtotime($range['end'] . ' UTC') + 86400);
 		$where = $settlement['kind'] === 'terminal'
-			? " AND l.description LIKE '%TPA%' AND l.operation_date=" . $this->sqlDate($raw->operation_date)
+			? " AND l.operation_date=" . $this->sqlDate($raw->operation_date)
 			: ' AND (l.bank_reference=' . $this->sqlText((string) $raw->bank_reference) . ' OR l.line_uid=' . $this->sqlText((string) $raw->line_uid) . ')';
 		$others = $this->transferRows("SELECT l.rowid,l.description,l.amount FROM {$p}kreabank_statement_line l"
 			. " JOIN {$p}kreabank_statement s ON s.rowid=l.fk_statement AND s.entity=l.entity"
@@ -68,8 +70,10 @@ trait KreaBankAutomaticTpaTrait
 			. $where . ' ORDER BY l.rowid' . $this->db->plimit(1001) . $suffix);
 		if (count($others) >= 1001) { return null; }
 		foreach ($others as $other) {
-			if ($settlement['kind'] === 'unicre' || self::automaticTpaSameCredit($identity, $amount,
-				KreaBankMatcher::tpaSettlementIdentity($other->description), (string) $other->amount)) { return null; }
+			if ($settlement['kind'] === 'provider') { return null; }
+			$otherDescriptor = self::automaticTpaDescriptor($other->description, $this->automaticReceiptRules, true);
+			if ((!$otherDescriptor && KreaBankDecimal::compare($amount, (string) $other->amount) === 0)
+				|| self::automaticTpaSameCredit($identity, $amount, $otherDescriptor['identity'] ?? '', (string) $other->amount)) { return null; }
 		}
 		// Include reconciled/imported rows. A different proven settlement is distinct evidence,
 		// while an unidentified equal amount remains a possible duplicate requiring review.
@@ -89,6 +93,7 @@ trait KreaBankAutomaticTpaTrait
 				if ($sameAmount || $this->automaticTpaNativeMayReferTo($candidate, $settlement, $raw)) { return null; }
 				continue;
 			}
+			if (!$sameAmount && $settlement['kind'] === 'provider' && $this->automaticTpaNativeMayReferTo($candidate, $settlement, $raw)) { return null; }
 			if (!$sameAmount && $nativeIdentity !== $identity) { continue; }
 			$claims = $this->automaticTpaNativeClaims($candidate, $raw, $nativeIdentity, $lock);
 			if ($claims === null) { return null; }
@@ -111,11 +116,12 @@ trait KreaBankAutomaticTpaTrait
 		if ($payments) { return null; }
 		$line = $this->native->getStatementLineById((int) $lineId);
 		return array('line'=>$line, 'identity'=>$identity, 'kind'=>$settlement['kind'], 'payment_mode'=>$paymentMode,
-			'bank_line_id'=>$reuse, 'amount_decimal'=>$amount, 'provider_source_uid'=>$provider['source_uid'] ?? '');
+			'bank_line_id'=>$reuse, 'amount_decimal'=>$amount, 'provider_source_uid'=>$provider['source_uid'] ?? '', 'rule'=>$settlement['rule'],
+			'rule_id'=>$settlement['rule_id'], 'rule_hash'=>$settlement['rule_hash']);
 	}
 
 	/** A provider credit needs its persisted identity and complete normalized source payload. */
-	private function automaticTpaProviderEvidence($raw, $lock)
+	private function automaticTpaProviderEvidence($raw, $lock, $settlement)
 	{
 		if ($raw->source_type !== 'fintable' || !preg_match('/^fintable:[a-f0-9]{64}$/D', (string) $raw->line_uid)
 			|| !is_string($raw->bank_reference) || strlen($raw->bank_reference) < 8 || strlen($raw->bank_reference) > 190
@@ -128,7 +134,10 @@ trait KreaBankAutomaticTpaTrait
 		if (!is_array($payload) || !hash_equals((string) $record->content_hash, hash('sha256', (string) $record->source_payload))
 			|| ($payload['line_uid'] ?? '') !== $raw->line_uid || $record->source_uid !== $raw->line_uid
 			|| ($payload['bank_reference'] ?? '') !== $raw->bank_reference || ($payload['operation_date'] ?? '') !== $raw->operation_date
-			|| ($payload['currency'] ?? '') !== $raw->currency || (self::automaticTpaDescriptor($payload['description'] ?? '')['kind'] ?? '') !== 'unicre') { return null; }
+			|| ($payload['currency'] ?? '') !== $raw->currency) { return null; }
+		$payloadDescriptor = self::automaticTpaDescriptor($payload['description'] ?? '', $this->automaticReceiptRules);
+		if (!$payloadDescriptor || $payloadDescriptor['rule_hash'] !== $settlement['rule_hash']
+			|| trim(preg_replace('/\\s+/u', ' ', (string) ($payload['description'] ?? ''))) !== trim(preg_replace('/\\s+/u', ' ', (string) $raw->description))) { return null; }
 		try { if (KreaBankDecimal::compare((string) ($payload['amount'] ?? ''), (string) $raw->amount) !== 0) { return null; } }
 		catch (InvalidArgumentException $error) { return null; }
 		if ($raw->bank_reference !== $record->provider_transaction_id
@@ -139,39 +148,42 @@ trait KreaBankAutomaticTpaTrait
 	/** Native labels can have display prefixes; refunds/fees never become settlement identities. */
 	private function automaticTpaNativeIdentity($candidate, $settlement, $raw)
 	{
-		$identities = array(); $unicre = false;
+		$identities = array(); $providers = array();
 		foreach (array($candidate->label, $candidate->num_chq, $candidate->description) as $text) {
-			if (preg_match('/\b(?:ESTORNO|DEVOLU[CÇ][AÃ]O|COMISS[AÃ]O|CANCELAMENTO|REFUND|CHARGEBACK)\b/iu', (string) $text)) { return null; }
-			$descriptor = self::automaticTpaDescriptor(preg_replace('/^.*?\b(?=FECHO TPA )/iu', '', (string) $text));
+			if (KreaBankAutomaticReceiptRules::conflicted((string) $text, $this->automaticReceiptRules, true, true)
+				|| KreaBankAutomaticReceiptRules::excluded((string) $text, array($settlement['rule']), true)) { return null; }
+			$descriptor = self::automaticTpaDescriptor((string) $text, $this->automaticReceiptRules, true, true);
 			if (($descriptor['kind'] ?? '') === 'terminal') { $identities[$descriptor['identity']] = true; }
-			$unicre = $unicre || (($descriptor['kind'] ?? '') === 'unicre');
+			if (($descriptor['kind'] ?? '') === 'provider') { $providers[$descriptor['rule_id']] = $descriptor; }
 		}
-		if (count($identities) > 1 || ($identities && $unicre)) { return null; }
+		if (count($identities) > 1 || count($providers) > 1 || ($identities && $providers)) { return null; }
 		if ($identities) { return (string) key($identities); }
-		if (!$unicre) { return ''; }
+		if (!$providers) { return ''; }
+		$provider = reset($providers);
 		$reference = trim((string) $candidate->bank_reference);
 		if ($reference !== '' && !empty($candidate->num_chq)
 			&& $candidate->num_chq !== KreaBankNativeBankAdapter::nativePaymentReference($reference)) { return null; }
 		if ($reference === '') { $reference = trim((string) $candidate->num_chq); }
-		if ($settlement['kind'] === 'unicre' && $candidate->num_chq === KreaBankNativeBankAdapter::nativePaymentReference((string) $raw->bank_reference)) {
+		if ($settlement['kind'] === 'provider' && $candidate->num_chq === KreaBankNativeBankAdapter::nativePaymentReference((string) $raw->bank_reference)) {
 			$reference = (string) $raw->bank_reference;
 		}
-		return strlen($reference) >= 8 ? 'unicre:' . hash('sha256', $reference) : '';
+		return strlen($reference) >= 8 ? KreaBankAutomaticReceiptRules::identity($provider, $reference) : '';
 	}
 
 	/** Contradictory evidence can block a related receipt, but never authorizes one. */
 	private function automaticTpaNativeMayReferTo($candidate, $settlement, $raw)
 	{
-		if ($settlement['kind'] === 'unicre') {
+		if ($settlement['kind'] === 'provider') {
 			return (string) $candidate->bank_reference === (string) $raw->bank_reference
 				|| (string) $candidate->num_chq === KreaBankNativeBankAdapter::nativePaymentReference((string) $raw->bank_reference);
 		}
 		foreach (array($candidate->label, $candidate->num_chq, $candidate->description) as $text) {
-			// Remove reversal words only to detect a reference to the source. The
-			// original text was rejected above and is never reusable identity evidence.
-			$text = preg_replace('/\b(?:ESTORNO|DEVOLU[CÇ][AÃ]O|COMISS[AÃ]O|CANCELAMENTO|REFUND|CHARGEBACK)\b/iu', '', (string) $text);
-			$text = preg_replace('/^.*?\b(?=FECHO TPA )/iu', '', $text);
-			if (KreaBankMatcher::tpaSettlementIdentity($text) === $settlement['identity']) { return true; }
+			// Exclusions remain authoritative above. Ignoring them here can only block a related receipt.
+			$reviewRules = $this->automaticReceiptRules;
+			foreach ($reviewRules as &$rule) { $rule['exclude_pattern'] = ''; }
+			unset($rule);
+			$descriptor = self::automaticTpaDescriptor((string) $text, $reviewRules, true, true);
+			if ($descriptor && $descriptor['identity'] === $settlement['identity']) { return true; }
 		}
 		return false;
 	}
@@ -187,8 +199,8 @@ trait KreaBankAutomaticTpaTrait
 			. $this->db->plimit(2) . ($lock ? ' FOR UPDATE' : ''));
 		if (count($claims) > 1) { return null; }
 		foreach ($claims as $claim) {
-			$descriptor = self::automaticTpaDescriptor($claim->description);
-			$claimIdentity = ($descriptor['kind'] ?? '') === 'unicre' ? 'unicre:' . hash('sha256', (string) $claim->bank_reference) : ($descriptor['identity'] ?? '');
+			$descriptor = $this->automaticTpaHistoricalDescriptor($claim, $lock);
+			$claimIdentity = $descriptor ? KreaBankAutomaticReceiptRules::identity($descriptor, (string) $claim->bank_reference) : '';
 			if ((int) $claim->entity !== $this->entity || (int) $claim->statement_entity !== $this->entity
 				|| (int) $claim->bank_account_id !== (int) $raw->bank_account_id || (string) $claim->currency !== (string) $raw->currency
 				|| (int) $claim->status !== 2 || (int) $candidate->rappro !== 1 || !empty($claim->is_duplicate)
@@ -202,6 +214,25 @@ trait KreaBankAutomaticTpaTrait
 		if ($this->paymentBatchMapsAvailable() && $this->transferRows("SELECT rowid FROM {$p}kreabank_payment_batch_line WHERE active_bank_line=$id"
 			. $this->db->plimit(1) . ($lock ? ' FOR UPDATE' : ''))) { return null; }
 		return $claims;
+	}
+
+	/** Audited rule snapshots keep historical receipt claims readable after configuration edits. */
+	private function automaticTpaHistoricalDescriptor($claim, $lock)
+	{
+		$rows = $this->transferRows('SELECT audit_type,payload_json FROM ' . $this->db->prefix() . 'kreabank_recon_audit WHERE entity=' . $this->entity
+			. ' AND fk_statement_line=' . (int) $claim->rowid . " AND audit_type IN ('reconcile','undo') ORDER BY rowid DESC"
+			. $this->db->plimit(1) . ($lock ? ' FOR UPDATE' : ''));
+		$audit = $rows ? json_decode($rows[0]->payload_json, true) : null;
+		if ($rows && $rows[0]->audit_type === 'reconcile' && is_array($audit) && isset($audit['settlement_rule'])) {
+			try {
+				$rules = KreaBankAutomaticReceiptRules::normalize(array($audit['settlement_rule']));
+				$descriptor = self::automaticTpaDescriptor($claim->description, $rules, true);
+				if (!$descriptor || !hash_equals($descriptor['rule_hash'], (string) ($audit['settlement_rule_hash'] ?? ''))
+					|| KreaBankAutomaticReceiptRules::identity($descriptor, (string) $claim->bank_reference) !== ($audit['settlement_identity'] ?? '')) { return null; }
+				return $descriptor;
+			} catch (InvalidArgumentException $error) { return null; }
+		}
+		return self::automaticTpaDescriptor($claim->description, $this->automaticReceiptRules, true);
 	}
 
 	/** Only a complete original auto receipt can explain a different same-counter amount. */
@@ -254,6 +285,7 @@ trait KreaBankAutomaticTpaTrait
 			$this->finalizeNativeReconciliation($line, $nativeId, $match['amount_decimal'], 'staged', array(
 				'strategy'=>'auto_tpa', 'is_auto'=>1, 'native'=>1, 'native_bank_line_id'=>$nativeId,
 				'terminal_settlement'=>$match['kind'] === 'terminal' ? $match['identity'] : '',
+				'settlement_rule'=>$match['rule'], 'settlement_rule_id'=>$match['rule_id'], 'settlement_rule_hash'=>$match['rule_hash'],
 				'settlement_kind'=>$match['kind'], 'settlement_identity'=>$match['identity'], 'settlement_amount'=>$match['amount_decimal'],
 				'provider_source_uid'=>$match['provider_source_uid'], 'created_receipt'=>$created, 'operation_code'=>(string) $persisted[0]->fk_type,
 			));

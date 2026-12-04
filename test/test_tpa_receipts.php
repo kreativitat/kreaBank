@@ -20,18 +20,19 @@ $cases = array(
  'TRANSFER TPA 1234567 PERIODO N 7' => '',
 );
 foreach ($cases as $description => $expected) {
- if (KreaBankMatcher::tpaSettlementIdentity($description) !== $expected) { throw new RuntimeException('Terminal identity classification failed'); }
+ if (KreaBankMatcher::tpaSettlementIdentity($description, KreaBankAutomaticReceiptRules::templates()) !== $expected) { throw new RuntimeException('Terminal identity classification failed'); }
 }
 class AutomaticTpaPurePolicy
 {
  use KreaBankAutomaticTpaTrait;
- public static function descriptor($value) { return self::automaticTpaDescriptor($value); }
+ public function __construct() { $this->automaticReceiptRules = KreaBankAutomaticReceiptRules::templates(); }
+ public static function descriptor($value) { $match = self::automaticTpaDescriptor($value, KreaBankAutomaticReceiptRules::templates()); return $match ? array('kind'=>$match['kind'],'identity'=>$match['identity']) : null; }
  public static function sameCredit($identity,$amount,$otherIdentity,$otherAmount) { return self::automaticTpaSameCredit($identity,$amount,$otherIdentity,$otherAmount); }
- public function nativeIdentity($candidate,$settlement,$source) { return $this->automaticTpaNativeIdentity($candidate,$settlement,$source); }
+ public function nativeIdentity($candidate,$settlement,$source) { $settlement['rule'] = $this->automaticReceiptRules[0]; return $this->automaticTpaNativeIdentity($candidate,$settlement,$source); }
 }
 $policyChecks = 0;
 foreach (array('TRF CRED SEPA+ DE UNICRE S.A.', 'trf cred sepa+ de unicre s.a.', " TRF  CRED SEPA+ DE UNICRE S.A. \n") as $description) {
- if (AutomaticTpaPurePolicy::descriptor($description) !== array('kind'=>'unicre','identity'=>'')) { throw new RuntimeException('Exact settlement originator descriptor rejected'); }
+ if (AutomaticTpaPurePolicy::descriptor($description) !== array('kind'=>'provider','identity'=>'')) { throw new RuntimeException('Exact settlement originator descriptor rejected'); }
  $policyChecks++;
 }
 foreach (array('UNICRE', 'TRANSFER UNICRE', 'TRF CRED SEPA+ DE UNICRE S.A. CUSTOMER', 'TRF CRED SEPA+ DE SAMPLE UNICRE S.A.',

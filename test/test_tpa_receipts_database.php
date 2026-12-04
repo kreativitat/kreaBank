@@ -24,7 +24,7 @@ tpaFixture(60001);
 checkAuto($service->getAutomaticTpaSuggestion(60001,array(101)) === null, 'TPA receipt creation defaults off');
 $jobCount=countAuto('cronjob');
 rejectAuto(static function () use($auto,$user) { $auto->configure($user,'enabled',array(101,102,103),false,true); },'TPA enablement requires an explicitly selected active native payment mode');
-$auto->configure($user,'enabled',array(101,102,103),false,true,'CB');
+$auto->configure($user,'enabled',array(101,102,103),false,true,'CB',false,KreaBankAutomaticReceiptRules::templates());
 checkAuto($auto->setting('TPA_ENABLED')==='1' && countAuto('cronjob')===$jobCount,'Opt-in uses the existing company job without another scheduler');
 checkAuto($service->getAutomaticTpaSuggestion(60001,array(101)) !== null, 'Recognized full settlement identity is eligible after explicit opt-in');
 checkAuto($service->getAutomaticTpaSuggestion(60001,array(102)) === null, 'Call account allowlist is enforced');
@@ -223,7 +223,7 @@ function unicreFixture($id,$amount='930.23',$reference=null) {
 }
 $reference=unicreFixture(60120);
 $suggestion=$service->getAutomaticTpaSuggestion(60120,array(101));
-checkAuto($suggestion!==null && $suggestion['kind']==='unicre' && $suggestion['bank_line_id']===0,'Exact UNICRE originator and persisted provider identity qualify a positive credit');
+checkAuto($suggestion!==null && $suggestion['kind']==='provider' && $suggestion['rule_id']==='unicre' && $suggestion['bank_line_id']===0,'Exact UNICRE originator and persisted provider identity qualify a positive credit');
 $before=countAuto('bank');
 checkAuto($service->reconcileAutomaticTpaReceipt(60120,array(101)) && countAuto('bank')===$before+1,'Verified provider settlement creates one native receipt');
 $mapped=$service->getBulkReviewLine(60120,'staged'); $nativeId=(int)$mapped['native_bank_line_id'];
