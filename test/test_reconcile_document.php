@@ -32,8 +32,9 @@ class DirectReviewFixtureService
 	public $executions = array();
 	public $fail = false;
 	public $partial = false;
+	public $collidingNative;
 	public function getLineById($id) {
-		if ($id === 11) { return $this->line; }
+		if ($id === 11) { return $this->collidingNative ?? $this->line; }
 		return in_array($id, array(12,13,14), true) ? array_merge($this->line, array('rowid'=>$id,'status'=>0)) : null;
 	}
 	public function getPendingLines(...$args) {
@@ -42,7 +43,10 @@ class DirectReviewFixtureService
 		return $lines;
 	}
 	public function getPendingLinesCount(...$args) { return count($this->getPendingLines()); }
-	public function getBulkReviewLine($id, $source) { return $this->owned && $id === 11 && $source === 'staged' ? $this->line : null; }
+	public function getBulkReviewLine($id, $source) {
+		if (!$this->owned || $id !== 11) { return null; }
+		return $source === 'staged' ? $this->line : ($source === 'native' ? $this->collidingNative : null);
+	}
 	public function getPaymentAccountReview(...$args) { return $this->accountReview; }
 	public function getSuggestionsForLines($lines, ...$args) { return array(11=>$this->suggestions); }
 	public function getLinkedPaymentDocuments(...$args) { return array(); }
@@ -96,10 +100,21 @@ function submitDirectReview($nativeWrite = true, $account = 81)
 	return eval($block);
 }
 
+function workspaceSourceLookups()
+{
+	$source = file_get_contents(__DIR__ . '/../line_workspace.inc.php');
+	$start = strpos($source, '$lineNamespace = ');
+	$end = strpos($source, '$form = new Form', $start);
+	return substr($source, $start, $end - $start);
+}
+
 function loadDirectQueue($lineId, $params, $queueContinue, $account = 81)
 {
 	global $service;
-	$navigationAccountId = $account; $pendingSort = array('field'=>'b.dateo', 'order'=>'DESC');
+	$navigationAccountId = $account;
+	$lineSource = $params['line_source'] ?? '';
+	eval(workspaceSourceLookups());
+	$pendingSort = array('field'=>'b.dateo', 'order'=>'DESC');
 	$queueOrder = kreabankReconcileQueueIds($params['queue_order'] ?? '');
 	$queueNext = kreabankReconcileQueueIds($params['queue_next'] ?? '');
 	$queueSearch = $params['queue_search'] ?? ''; $selectedLine = null;
@@ -111,7 +126,7 @@ function loadDirectQueue($lineId, $params, $queueContinue, $account = 81)
 	$GLOBALS['request'] = $params;
 	try { eval(substr($source, $start, $end - $start)); }
 	finally { $GLOBALS['request'] = $previousRequest; }
-	return array('selected'=>$selectedLine['rowid'] ?? 0, 'order'=>array_column($pendingLines, 'rowid'), 'search'=>$queueSearch, 'account'=>$navigationAccountId);
+	return array('selected'=>$selectedLine['rowid'] ?? 0, 'order'=>array_column($pendingLines, 'rowid'), 'search'=>$queueSearch, 'account'=>$navigationAccountId) + (isset($params['line_source']) ? array('selected_source'=>$selectedLine ? $lineNamespace($selectedLine) : null) : array());
 }
 
 function submitQueueAction($action)
@@ -119,6 +134,9 @@ function submitQueueAction($action)
 	global $service, $user, $langs;
 	$canNativeWrite = true;
 	$queueContinue = false; $lineId = GETPOSTINT('line_id');
+	$lineSource = (string) GETPOST('line_source');
+	$navigationAccountId = 81;
+	eval(workspaceSourceLookups());
 	$quickEntryFailed = false; $quickEntryFormState = array();
 	$reportActionException = static function ($e, ...$args) { $GLOBALS['events'][] = array('error', $e->getMessage()); };
 	$sanitizeUiErrorMessage = static function ($value) { return $value; };
@@ -270,4 +288,12 @@ checkDirect(kreabankReconcileQueueIds('12,12,0,-1,13,x,2147483648') === array(12
 checkDirect(kreabankReconcileQueueIds(array(12,13)) === array() && kreabankReconcileQueueIds(str_repeat('1', 2212)) === array(), 'Malformed or overlong navigation state is bounded');
 checkDirect(count(kreabankReconcileQueueIds(implode(',', range(1,250)))) === 201, 'Navigation state cannot exceed the loaded queue bound');
 checkDirect(kreabankReconcileQueueState(array(), array(11,12), array(12), true)['line_id'] === 0, 'An exhausted queue has no fabricated successor');
+
+resetDirectReview();
+$service->collidingNative = array_merge($service->line, array('fk_statement'=>0, 'amount'=>-40));
+checkDirect(loadDirectQueue(11, array('line_source'=>'staged'), false)['selected_source'] === 'staged', 'Imported link selects the staged row despite the same managed bank ID');
+checkDirect(loadDirectQueue(11, array('line_source'=>'native'), false)['selected_source'] === 'native', 'Native link retains its namespace when a staged row has the same ID');
+checkDirect(loadDirectQueue(12, array('line_source'=>'native'), false)['selected'] === 0, 'A missing namespaced line does not open a different row');
+$request = array('line_id'=>11, 'line_source'=>'staged', 'selected_docs'=>array('native_bank__22'), 'doc_amount'=>array('native_bank__22'=>125.5));
+checkDirect(submitQueueAction('reconcile') && $service->executions[0][8] === 'staged', 'Manual assignment preserves the selected staged namespace through execution');
 echo 'OK: ' . $checks . " direct one-by-one approval checks (synthetic, no database)\n";

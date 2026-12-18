@@ -1032,9 +1032,10 @@ class KreaBankService
 	 * @param int|null $intervalDays
 	 * @param bool $includeReconciledLinked Include linked payments already conciliated in native bank module
 	 * @param bool $includeCustomerTransfers Enrich recorded customer transfers for explicit manual review only
+	 * @param string $lineSource Namespace of the excluded workspace line, if known
 	 * @return array<int,array<string,mixed>>
 	 */
-	public function getOpenDocuments($direction = 0, $limit = 250, $anchorDate = null, $intervalDays = null, $excludeBankLineId = 0, $bankAccountId = 0, $includeReconciledLinked = true, $includeCustomerTransfers = false)
+	public function getOpenDocuments($direction = 0, $limit = 250, $anchorDate = null, $intervalDays = null, $excludeBankLineId = 0, $bankAccountId = 0, $includeReconciledLinked = true, $includeCustomerTransfers = false, $lineSource = '')
 	{
 		$direction = (int) $direction;
 		$limit = max(20, (int) $limit);
@@ -1042,7 +1043,7 @@ class KreaBankService
 		$includeReconciledLinked = !empty($includeReconciledLinked);
 		$excludeNativeLineId = $excludeBankLineId;
 		if ($excludeBankLineId > 0) {
-			$excludeLine = $this->getLineById($excludeBankLineId);
+			$excludeLine = $lineSource === '' ? $this->getLineById($excludeBankLineId) : $this->getBulkReviewLine($excludeBankLineId, $lineSource);
 			if (!empty($excludeLine)) {
 				if (!empty($excludeLine['native_bank_line_id'])) {
 					$excludeNativeLineId = (int) $excludeLine['native_bank_line_id'];
@@ -2229,9 +2230,10 @@ class KreaBankService
 	 * @param int $confidenceScore
 	 * @param int[]|null $automaticAccounts Non-null enforces unattended native-only checks
 	 * @param array|null $reviewedRow Exact pair authenticated by the manual review controller
+	 * @param string $lineSource Namespace selected by the manual workspace
 	 * @return int
 	 */
-	public function reconcileLine($lineId, $links, $strategy = 'manual', $isAuto = 0, $note = '', $confidenceScore = 0, $automaticAccounts = null, $reviewedRow = null)
+	public function reconcileLine($lineId, $links, $strategy = 'manual', $isAuto = 0, $note = '', $confidenceScore = 0, $automaticAccounts = null, $reviewedRow = null, $lineSource = '')
 	{
 		$isReviewedBulk = $reviewedRow !== null;
 		$isWriteOff = !empty($reviewedRow['writeoff']);
@@ -2273,7 +2275,8 @@ class KreaBankService
 		}
 		$reviewSource = $isReviewedBulk && !empty($reviewedRow['line']['fk_statement']) ? 'staged' : 'native';
 		$line = $isReviewedBulk ? $this->getBulkReviewLine($lineId, $reviewSource)
-			: ($isAutomaticNative ? $this->native->getStatementLineById($lineId) : $this->getLineById($lineId));
+			: ($isAutomaticNative ? $this->native->getStatementLineById($lineId)
+				: ($lineSource === '' ? $this->getLineById($lineId) : $this->getBulkReviewLine($lineId, $lineSource)));
 		if (!$line) {
 			throw new Exception('Unknown bank line');
 		}
@@ -2345,8 +2348,12 @@ class KreaBankService
 			// Serialize scheduled and manual claims on the same staged record.
 			if (!empty($line['fk_statement'])) {
 				$this->lockReconciliationRow('kreabank_statement_line', (int) $line['rowid']);
-			} elseif ($isReviewedBulk) {
+			} elseif ($isReviewedBulk || $lineSource !== '') {
 				$this->lockReconciliationRow('bank', (int) $line['rowid']);
+			}
+			if (!$isReviewedBulk && !$isAutomaticNative && $lineSource !== ''
+				&& $this->getBulkReviewLine($lineId, $lineSource) !== $line) {
+				throw new Exception('Bank line changed before reconciliation');
 			}
 			if ($selectedNativeBankLink !== null) {
 				$this->lockReconciliationRow('bank', (int) $selectedNativeBankLink['fk_doc']);
@@ -3292,12 +3299,13 @@ class KreaBankService
 	 * @param string $note
 	 * @return int
 	 */
-	public function createQuickEntryAndReconcile($lineId, $entryType, $label, $amount, $fkSoc = 0, $note = '', $ruleReview = null, $confirmedMovementIds = array())
+	public function createQuickEntryAndReconcile($lineId, $entryType, $label, $amount, $fkSoc = 0, $note = '', $ruleReview = null, $confirmedMovementIds = array(), $lineSource = '')
 	{
 		if (!in_array($entryType, array('expense', 'bank_fee', 'payment'), true)) { throw new InvalidArgumentException('Unsupported bank entry type'); }
 		$this->ensureQuickEntryTable();
 
-		$line = $ruleReview ? $this->getBulkReviewLine($lineId, 'staged') : $this->getLineById($lineId);
+		$line = $ruleReview ? $this->getBulkReviewLine($lineId, 'staged')
+			: ($lineSource === '' ? $this->getLineById($lineId) : $this->getBulkReviewLine($lineId, $lineSource));
 		if (!$line) {
 			throw new Exception('Unknown statement line');
 		}
@@ -3369,7 +3377,7 @@ class KreaBankService
 				$ruleReview ? 'bulk_manual' : 'quick_entry',
 				0,
 				$note,
-				0, null, $ruleReview
+				0, null, $ruleReview, $lineSource
 			);
 		} catch (Exception $e) {
 			$reconcileError = trim((string) preg_replace('/\s+/', ' ', (string) $e->getMessage()));
@@ -3999,9 +4007,9 @@ class KreaBankService
 	 * @param int $lineId
 	 * @return array<int,array<string,mixed>>
 	 */
-	public function getLineLinks($lineId)
+	public function getLineLinks($lineId, $lineSource = '')
 	{
-		$line = $this->getLineById((int) $lineId);
+		$line = $lineSource === '' ? $this->getLineById((int) $lineId) : $this->getBulkReviewLine((int) $lineId, $lineSource);
 		if (empty($line)) {
 			return array();
 		}
@@ -6481,7 +6489,7 @@ class KreaBankService
 		}
 
 		if ($docType === 'native_bank') {
-			$line = $this->getLineById((int) $docId);
+			$line = $this->native->getBankLineById((int) $docId);
 			if (!$line) {
 				return 'BANK-' . ((int) $docId);
 			}

@@ -259,7 +259,7 @@ class KreaBankQuickFlowMovementServiceStub extends KreaBankService
 		return $this->stubLine;
 	}
 
-	public function reconcileLine($lineId, $links, $strategy = 'manual', $isAuto = 0, $note = '', $confidenceScore = 0, $automaticAccounts = null, $reviewedRow = null)
+	public function reconcileLine($lineId, $links, $strategy = 'manual', $isAuto = 0, $note = '', $confidenceScore = 0, $automaticAccounts = null, $reviewedRow = null, $lineSource = '')
 	{
 		$this->reconcileCalls[] = array('line_id'=>$lineId, 'links'=>$links, 'strategy'=>$strategy, 'is_auto'=>$isAuto);
 		$this->db->begin();
