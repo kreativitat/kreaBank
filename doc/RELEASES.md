@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased
+
+- Allow signed manual reconciliation of one or more customer credit-note refunds
+  on an outgoing bank movement in the reconciliation-list workspace.
+
 ## 1.21.8 — 2026-12-04
 
 - Keep automatic-rule fields stacked and readable on mobile within the native Dolibarr settings shell, overriding its fixed table-row heights only inside this editor.

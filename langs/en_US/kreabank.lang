@@ -1071,3 +1071,10 @@ KreaBankReceiptRuleColumn=Automatic rule
 
 KreaBankReceiptRuleEnabled=Enabled
 KreaBankReceiptRuleDisabled=Disabled
+
+KreaBankReviewExistingCreditNote=Customer credit note
+KreaBankReviewConsequenceCreditNote=Records a native customer refund payment and links it to this bank debit.
+KreaBankReviewRefundCreditNote=Refund this credit note
+KreaBankReviewSelectRefund=Select for combined refund
+KreaBankReviewRefundSelected=Refund selected credit notes
+KreaBankReviewRefundSelectionHelp=Select the credit notes refunded by this debit. Their allocations must exactly equal its remaining amount.

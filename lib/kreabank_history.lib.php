@@ -16,7 +16,7 @@ function kreabankHistoryCodeLabel($value, $kind, $langs)
 		'payment_various'=>'VariousPayment','payment_expensereport'=>'ExpenseReportPayment','payment_donation'=>'DonationPayment',
 		'payment_loan'=>'LoanPayment','payment_withdraw'=>'WithdrawalPayment','banktransfert'=>'BankTransfer',
 		'company'=>'ThirdParty','user'=>'User','bank_line'=>'KreaBankHistoryNativeEntry','native_bank'=>'KreaBankHistoryNativeEntry',
-		'customer_invoice'=>'CustomerInvoice','supplier_invoice'=>'SupplierInvoice','tax'=>'SocialContribution','sc'=>'SocialContribution','salary'=>'Salary',
+		'customer_invoice'=>'CustomerInvoice','customer_credit_note'=>'KreaBankReviewExistingCreditNote','supplier_invoice'=>'SupplierInvoice','tax'=>'SocialContribution','sc'=>'SocialContribution','salary'=>'Salary',
 		'quick_entry'=>'KreaBankHistoryActionQuickEntry',
 	);
 	$actions = array(

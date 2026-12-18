@@ -1071,3 +1071,10 @@ KreaBankReceiptRuleColumn=Regra automática
 
 KreaBankReceiptRuleEnabled=Ativa
 KreaBankReceiptRuleDisabled=Inativa
+
+KreaBankReviewExistingCreditNote=Nota de crédito de cliente
+KreaBankReviewConsequenceCreditNote=Regista um reembolso nativo ao cliente e associa-o a este débito bancário.
+KreaBankReviewRefundCreditNote=Reembolsar esta nota de crédito
+KreaBankReviewSelectRefund=Selecionar para reembolso conjunto
+KreaBankReviewRefundSelected=Reembolsar notas de crédito selecionadas
+KreaBankReviewRefundSelectionHelp=Selecione as notas de crédito reembolsadas por este débito. As alocações devem corresponder exatamente ao montante restante.
