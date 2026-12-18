@@ -1,5 +1,17 @@
 # Generic
 # Opening reconciliation
+KreaBankImportReviewMapping=Rever a correspondência de campos
+KreaBankImportStep=Passo %s
+KreaBankImportReviewConfirm=Rever e confirmar a importação.
+KreaBankImportReviewDuplicates=Rever possíveis duplicados e escolher as linhas a importar.
+KreaBankImportMappingEditor=Editor de correspondência de campos
+KreaBankImportShowMappingEditor=Mostrar editor de correspondência de campos
+KreaBankImportLayoutSignature=Assinatura do formato
+KreaBankImportConfirmedDuplicateActions=A importação deste ficheiro já foi confirmada. Escolha abaixo o que fazer com os possíveis duplicados.
+KreaBankImportSkippedDuplicatesReview=Alguns possíveis duplicados foram ignorados. Escolha as linhas a importar ou conclua sem as importar.
+KreaBankImportShowMapping=Mostrar correspondência de campos
+KreaBankImportHideMapping=Ocultar correspondência de campos
+
 KreaBankOpeningTitle=Reconciliação inicial
 KreaBankOpeningPurpose=Defina a posição inicial confirmada de cada conta bancária. Os movimentos anteriores à data de início são considerados reconciliados; a reconciliação continua normalmente a partir dessa data.
 KreaBankOpeningOverview=Posições iniciais aplicadas
