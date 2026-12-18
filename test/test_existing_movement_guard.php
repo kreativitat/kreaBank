@@ -114,7 +114,7 @@ $check($blocked($service, array('rowid' => 401, 'fk_statement' => 0, 'bank_accou
 $serviceSource = file_get_contents(dirname(__DIR__) . '/class/KreaBankService.class.php');
 $check(strpos($serviceSource, '$this->assertNoExistingMovementForCreation($line, $ruleReview ? array() : $confirmedMovementIds);') !== false, 'rule entries cannot override');
 $controller = file_get_contents(dirname(__DIR__) . '/line_workspace.inc.php');
-$check(strpos($controller, '$service->assertNoExistingMovementForCreation($lineId, $confirmedMovementIds);') !== false
+$check(strpos($controller, '$service->assertNoExistingMovementForCreation($sourceLine, $confirmedMovementIds);') !== false
 	&& strpos($controller, 'name="confirm_existing_movements"') !== false, 'ordinary movement creation remains guarded and confirmable');
 
 // Every flow that would materialize a movement passes the last in-transaction gate.

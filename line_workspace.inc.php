@@ -43,6 +43,8 @@ if (!$user->hasRight('banque', 'lire')) {
 
 $action = GETPOST('action', 'aZ09');
 $lineId = GETPOSTINT('line_id');
+$lineSource = (string) GETPOST('line_source', 'aZ09');
+if ($lineSource !== '' && !in_array($lineSource, array('staged', 'native'), true)) { accessforbidden(); }
 $openDocumentsSearch = trim((string) GETPOST('open_doc_search', 'restricthtml'));
 $searchOtherAccounts = (GETPOSTINT('search_accounts') === 1 || $openDocumentsSearch !== '' || $action === 'change_movement_account');
 $otherAccountDocuments = array();
@@ -61,6 +63,13 @@ $queueContinue = ($_SERVER['REQUEST_METHOD'] === 'GET' && GETPOSTINT('queue_cont
 $documentColumns = array('suggestion' => 'KreaBankBulkMatchSuggested', 'ref' => 'Ref', 'doc_date' => 'KreaBankDate', 'thirdparty_name' => 'KreaBankCounterparty', 'amount_open' => 'KreaBankAmount');
 $documentSort = kreabankListSort($documentColumns, 'suggestion', 'DESC', 'doc_');
 $service = new KreaBankService($db, $user, $langs);
+$lineNamespace = static function ($line) {
+	return empty($line['fk_statement']) ? 'native' : 'staged';
+};
+$readLine = static function ($id, $source) use ($service, &$navigationAccountId) {
+	$line = $source === '' ? $service->getLineById($id) : $service->getBulkReviewLine($id, $source);
+	return $line && ($navigationAccountId === 0 || (int) $line['bank_account_id'] === $navigationAccountId) ? $line : null;
+};
 $form = new Form($db);
 $canNativeWrite = ($user->hasRight('banque', 'modifier') || $user->hasRight('banque', 'consolidate'));
 $quickEntryFailed = false;
@@ -187,7 +196,7 @@ foreach ($existingMovementStore as $existingMovementLine => $existingMovementEnt
 	if (!is_array($existingMovementEntry) || (int) ($existingMovementEntry['expires'] ?? 0) < time()
 		|| (int) ($existingMovementEntry['entity'] ?? 0) !== (int) $conf->entity || (int) ($existingMovementEntry['user'] ?? 0) !== (int) $user->id) {
 		unset($_SESSION['kreabank_existing_movements'][$existingMovementLine]);
-	} elseif ($_SERVER['REQUEST_METHOD'] === 'POST' && (int) $existingMovementLine === (int) $lineId) {
+	} elseif ($_SERVER['REQUEST_METHOD'] === 'POST' && $existingMovementLine === $lineSource . ':' . (int) $lineId) {
 		$service->allowConfirmedExistingMovements((int) $lineId, (array) $existingMovementEntry['ids']);
 	}
 }
@@ -196,8 +205,10 @@ if ($action === 'confirm_existing_movements') {
 	try {
 		$confirmedMovementIds = array_values(array_filter(array_map('intval', explode(',', (string) GETPOST('confirm_existing_movements', 'alphanohtml')))));
 		if ($lineId <= 0 || !$confirmedMovementIds || !GETPOSTINT('confirm_existing_checked')) { throw new Exception($langs->trans('KreaBankInvalidInput')); }
-		$service->assertNoExistingMovementForCreation($lineId, $confirmedMovementIds);
-		$_SESSION['kreabank_existing_movements'][(int) $lineId] = array('ids' => $confirmedMovementIds, 'expires' => time() + 900, 'entity' => (int) $conf->entity, 'user' => (int) $user->id);
+		$sourceLine = $readLine($lineId, $lineSource);
+		if (!$sourceLine) { throw new Exception($langs->trans('KreaBankInvalidInput')); }
+		$service->assertNoExistingMovementForCreation($sourceLine, $confirmedMovementIds);
+		$_SESSION['kreabank_existing_movements'][$lineNamespace($sourceLine) . ':' . (int) $lineId] = array('ids' => $confirmedMovementIds, 'expires' => time() + 900, 'entity' => (int) $conf->entity, 'user' => (int) $user->id);
 		setEventMessages($langs->trans('KreaBankExistingMovementConfirmed'), null, 'mesgs');
 	} catch (Throwable $e) { $reportActionException($e, 'confirm_existing_movements'); }
 }
@@ -347,7 +358,7 @@ if ($action === 'reconcile' && $user->hasRight('kreabank', 'reconciliation', 'wr
 	$lineForReconcile = null;
 	$lineOutstandingForReconcile = 0.0;
 	if ($lineId > 0) {
-		$lineForReconcile = $service->getLineById($lineId);
+		$lineForReconcile = $readLine($lineId, $lineSource);
 		if (!empty($lineForReconcile)) {
 			$lineOutstandingForReconcile = max(0.0, abs((float) $lineForReconcile['amount']) - abs((float) $lineForReconcile['allocated_amount']));
 			if ($lineOutstandingForReconcile <= 0.00001) {
@@ -388,7 +399,7 @@ if ($action === 'reconcile' && $user->hasRight('kreabank', 'reconciliation', 'wr
 				}
 				if ($allocatedAmount <= 0.00001) {
 					if (!array_key_exists($docId, $sourceLineAmountCache)) {
-						$sourceLine = $service->getLineById($docId);
+						$sourceLine = $service->getBulkReviewLine($docId, 'native');
 						$sourceLineAmountCache[$docId] = (!empty($sourceLine) ? abs((float) $sourceLine['amount']) : 0.0);
 					}
 					$allocatedAmount = (float) $sourceLineAmountCache[$docId];
@@ -423,13 +434,13 @@ if ($action === 'reconcile' && $user->hasRight('kreabank', 'reconciliation', 'wr
 		}
 	}
 
-	if (!empty($links)) {
+	if ($lineForReconcile && !empty($links)) {
 		try {
 			$maxScore = 0;
 			foreach ($links as $l) {
 				$maxScore = max($maxScore, (int) $l['match_score']);
 			}
-			$service->reconcileLine($lineId, $links, 'manual', 0, '', $maxScore);
+			$service->reconcileLine($lineId, $links, 'manual', 0, '', $maxScore, null, null, $lineNamespace($lineForReconcile));
 			$queueContinue = true;
 			setEventMessages($langs->trans('KreaBankReconcileDone'), null, 'mesgs');
 		} catch (Exception $e) {
@@ -455,13 +466,15 @@ if ($action === 'quick_assign' && $user->hasRight('kreabank', 'reconciliation', 
 
 	if ($lineId > 0 && $docId > 0 && $allocatedAmount > 0 && !empty($docType)) {
 		try {
+			$sourceLine = $readLine($lineId, $lineSource);
+			if (!$sourceLine) { throw new Exception($langs->trans('KreaBankInvalidInput')); }
 			$service->reconcileLine($lineId, array(array(
 				'doc_type' => $docType,
 				'fk_doc' => $docId,
 				'allocated_amount' => $allocatedAmount,
 				'match_score' => $matchScore,
 				'match_reasons' => $matchReasons ? explode(',', $matchReasons) : array('drag_drop'),
-			)), 'drag_drop', 0, '', $matchScore);
+			)), 'drag_drop', 0, '', $matchScore, null, null, $lineNamespace($sourceLine));
 			$queueContinue = true;
 			setEventMessages($langs->trans('KreaBankReconcileDone'), null, 'mesgs');
 		} catch (Exception $e) {
@@ -484,8 +497,10 @@ if ($action === 'quick_entry' && $user->hasRight('kreabank', 'reconciliation', '
 	if ($lineId > 0 && $label !== '' && $amount > 0) {
 		$confirmedMovementIds = array_filter(array_map('intval', explode(',', (string) GETPOST('confirm_existing_movements', 'alphanohtml'))));
 		try {
-			$service->assertNoExistingMovementForCreation($lineId, $confirmedMovementIds);
-			$service->createQuickEntryAndReconcile($lineId, $entryType, $label, $amount, 0, $note, null, $confirmedMovementIds);
+			$sourceLine = $readLine($lineId, $lineSource);
+			if (!$sourceLine) { throw new Exception($langs->trans('KreaBankInvalidInput')); }
+			$service->assertNoExistingMovementForCreation($sourceLine, $confirmedMovementIds);
+			$service->createQuickEntryAndReconcile($lineId, $entryType, $label, $amount, 0, $note, null, $confirmedMovementIds, $lineNamespace($sourceLine));
 			setEventMessages($langs->trans('KreaBankQuickEntryDone'), null, 'mesgs');
 			$queueContinue = true;
 		} catch (Exception $e) {
@@ -616,8 +631,8 @@ $loadLineCandidates = static function ($line, $limit, $intervalDays, $anchorDate
 	$bankAccountIdValue = (int) (!empty($line['bank_account_id']) ? $line['bank_account_id'] : 0);
 
 	return array(
-		'documents' => $service->getOpenDocuments($directionValue, (int) $limit, $anchorDate, $intervalDays, $lineIdValue, $bankAccountIdValue, false),
-		'suggestions' => $service->getSuggestionsForLine($lineIdValue, 0, $dateTolerance, $intervalDays, false),
+		'documents' => $service->getOpenDocuments($directionValue, (int) $limit, $anchorDate, $intervalDays, $lineIdValue, $bankAccountIdValue, false, false, empty($line['fk_statement']) ? 'native' : 'staged'),
+		'suggestions' => $service->getSuggestionsForLines(array($line), 0, $dateTolerance, $intervalDays, false)[$lineIdValue] ?? array(),
 	);
 };
 
@@ -625,15 +640,11 @@ try {
 	$requestedLineId = (int) $lineId;
 	$requestedLine = null;
 	if ($requestedLineId > 0) {
-		$requestedLine = $service->getLineById($requestedLineId);
+		$requestedLine = $readLine($requestedLineId, $lineSource);
 	}
 
 	if (!empty($requestedLine)) {
-		if ($navigationAccountId > 0 && (int) $requestedLine['bank_account_id'] !== $navigationAccountId) {
-			$requestedLine = null;
-			$lineId = 0;
-			$requestedLineId = 0;
-		} elseif ($navigationAccountId === 0 && !GETPOSTISSET('account_context') && !$queueOrder && !$queueContinue) {
+		if ($navigationAccountId === 0 && !GETPOSTISSET('account_context') && !$queueOrder && !$queueContinue) {
 			$navigationAccountId = (int) $requestedLine['bank_account_id'];
 			$navigationAccount = kreabankNavigationAccount($navigationAccountId);
 		}
@@ -655,11 +666,11 @@ try {
 	}
 	$pendingLineIds = array();
 	foreach ($pendingLines as $pendingLine) {
-		$pendingLineIds[(int) $pendingLine['rowid']] = true;
+		$pendingLineIds[(int) $pendingLine['rowid']] = $pendingLine;
 	}
 	if (!empty($requestedLine) && (int) $requestedLine['status'] === 3 && empty($pendingLineIds[$requestedLineId])) {
 		array_unshift($pendingLines, $requestedLine);
-		$pendingLineIds[$requestedLineId] = true;
+		$pendingLineIds[$requestedLineId] = $requestedLine;
 		$pendingLinesTotal++;
 	}
 
@@ -670,12 +681,10 @@ try {
 		$lineId = (int) $pendingLines[0]['rowid'];
 	}
 
-	if (!$selectedLine && $lineId > 0) {
-		$selectedLine = $service->getLineById($lineId);
-	}
-	if (!$selectedLine && !empty($pendingLines)) {
-		$lineId = (int) $pendingLines[0]['rowid'];
-		$selectedLine = $service->getLineById($lineId);
+	$explicitLineMissing = $requestedLineId > 0 && $lineSource !== '' && !$requestedLine && !$advanceQueue;
+	if (!$selectedLine && !$explicitLineMissing && !empty($pendingLines)) {
+		$selectedLine = $pendingLineIds[$lineId] ?? $pendingLines[0];
+		$lineId = (int) $selectedLine['rowid'];
 	}
 
 	if ($selectedLine) {
@@ -697,7 +706,7 @@ try {
 		$candidateSet = $loadLineCandidates($selectedLine, $openDocsLimit, $openDocsIntervalDays, $openDocsAnchorDate);
 		$documents = (array) $candidateSet['documents'];
 		$suggestions = (array) $candidateSet['suggestions'];
-		$lineLinks = $service->getLineLinks((int) $selectedLine['rowid']);
+		$lineLinks = $service->getLineLinks((int) $selectedLine['rowid'], empty($selectedLine['fk_statement']) ? 'native' : 'staged');
 		if (!$isLoteBatchLine && !$batchDetectedAuto) {
 			$batchMlPrediction = $service->predictBatchMl($selectedLine, $documents);
 			if (!empty($batchMlPrediction['enabled']) && !empty($batchMlPrediction['is_batch'])) {
@@ -1277,7 +1286,7 @@ $renderQuickEntryForm = static function ($line, $openDocSearch, $prefillLabel, $
 	$prefillAmountNumber = max(0, (float) price2num((string) $prefillAmount, 'MU'));
 	print '<form id="krea_quick_entry_form_' . $lineIdValue . '" method="POST" action="' . dol_escape_htmltag($_SERVER['PHP_SELF']) . '">';
 	print kreabankNavigationHiddenFields($navigationAccountId) . '<input type="hidden" name="workspace" value="1">' . $queueNavigationFields;
-	foreach (array('token'=>newToken(), 'action'=>'quick_entry', 'line_id'=>$lineIdValue, 'open_doc_search'=>$openDocSearch) as $name=>$value) {
+	foreach (array('token'=>newToken(), 'action'=>'quick_entry', 'line_id'=>$lineIdValue, 'line_source'=>empty($line['fk_statement']) ? 'native' : 'staged', 'open_doc_search'=>$openDocSearch) as $name=>$value) {
 		print '<input type="hidden" name="' . $name . '" value="' . dol_escape_htmltag((string) $value) . '">';
 	}
 	if ((int) $forceBatchDetect > 0) { print '<input type="hidden" name="force_batch_detect" value="1">'; }
@@ -1394,16 +1403,18 @@ print '<div class="kb-recon" data-initial-workflow="' . $initialWorkflow . '" da
 print '<aside class="kb-queue" aria-labelledby="kb-queue-heading"><details class="kb-queue-disclosure" open>';
 print '<summary class="kb-queue-heading"><h2 id="kb-queue-heading">' . $langs->trans('KreaBankWorkspacePending') . '</h2><span class="kb-count">' . ((int) $pendingLinesTotal) . '</span></summary>';
 print '<div class="kb-queue-search kb-js-only"><label for="kb-pending-search">' . $langs->trans('KreaBankWorkspaceSearchQueue') . '</label><input type="search" id="kb-pending-search" autocomplete="off" aria-controls="kb-pending-list" placeholder="' . dol_escape_htmltag($langs->trans('KreaBankWorkspaceSearchHint')) . '"></div>';
-$reconciliationSortParams = array_merge(kreabankListParameters(), array('account_context' => $navigationAccountId, 'line_id' => $lineId, 'search_accounts' => $searchOtherAccounts ? 1 : 0));
+$selectedSource = !empty($selectedLine['fk_statement']) ? 'staged' : 'native';
+$reconciliationSortParams = array_merge(kreabankListParameters(), array('account_context' => $navigationAccountId, 'line_id' => $lineId, 'line_source' => $selectedSource, 'search_accounts' => $searchOtherAccounts ? 1 : 0));
 print kreabankListSortLinks($pendingColumns, $pendingSort, $reconciliationSortParams);
 print '<nav id="kb-pending-list" class="kb-pending-list" aria-label="' . dol_escape_htmltag($langs->trans('KreaBankWorkspacePending')) . '">';
 foreach ($pendingLines as $line) {
-	$isSelected = ((int) $line['rowid'] === (int) $lineId);
+	$queueSource = empty($line['fk_statement']) ? 'native' : 'staged';
+	$isSelected = ((int) $line['rowid'] === (int) $lineId && $queueSource === $selectedSource);
 	$lineTitle = trim((string) $line['description']);
 	if ($lineTitle === '') { $lineTitle = (string) ($line['counterparty_name'] ?: $line['payment_reference']); }
 	if ($lineTitle === '') { $lineTitle = $langs->trans('KreaBankStatementLine') . ' #' . (int) $line['rowid']; }
 	$lineDate = dol_print_date(strtotime((string) $line['operation_date']), 'day');
-	$queueParams = array('line_id' => (int) $line['rowid'], 'sortfield' => $pendingSort['field'], 'sortorder' => $pendingSort['order']);
+	$queueParams = array('line_id' => (int) $line['rowid'], 'line_source' => $queueSource, 'sortfield' => $pendingSort['field'], 'sortorder' => $pendingSort['order']);
 	if ($navigationAccountId === 0) { $queueParams['account_context'] = 0; }
 	$lineUrl = kreabankWorkspaceUrl('reconcile', $navigationAccountId) . '&' . http_build_query($queueParams);
 	$searchText = implode(' ', array($lineTitle, $line['counterparty_name'], $line['payment_reference'], $line['bank_reference'], $line['bank_account_ref'], $lineDate, $line['amount'], kreabankPrice($line['amount']), $line['currency']));
@@ -1430,11 +1441,11 @@ if (!$selectedLine) {
 		print '<form method="POST" action="' . dol_escape_htmltag($_SERVER['PHP_SELF']) . '" class="kb-existing-movement-confirm">';
 		print (kreabankNavigationHiddenFields($navigationAccountId) . '<input type="hidden" name="workspace" value="1">') . $queueNavigationFields;
 		print '<input type="hidden" name="token" value="' . newToken() . '"><input type="hidden" name="action" value="confirm_existing_movements">';
-		print '<input type="hidden" name="line_id" value="' . ((int) $selectedLine['rowid']) . '"><input type="hidden" name="confirm_existing_movements" value="' . implode(',', $existingMovementIds) . '">';
+		print '<input type="hidden" name="line_source" value="' . $selectedSource . '"><input type="hidden" name="line_id" value="' . ((int) $selectedLine['rowid']) . '"><input type="hidden" name="confirm_existing_movements" value="' . implode(',', $existingMovementIds) . '">';
 		print '<label><input type="checkbox" name="confirm_existing_checked" value="1" required> ' . dol_escape_htmltag($langs->transnoentitiesnoconv('KreaBankExistingMovementConfirm', '#' . implode(', #', $existingMovementIds))) . '</label> ';
 		print '<button class="button small" type="submit">' . $langs->trans('Confirm') . '</button></form>';
 	}
-	$forceBatchUrl = kreabankWorkspaceUrl('reconcile', $navigationAccountId) . '&line_id=' . (int) $selectedLine['rowid'] . '&force_batch_detect=1';
+	$forceBatchUrl = kreabankWorkspaceUrl('reconcile', $navigationAccountId) . '&line_id=' . (int) $selectedLine['rowid'] . '&line_source=' . $selectedSource . '&force_batch_detect=1';
 	if ($openDocumentsSearch !== '') { $forceBatchUrl .= '&open_doc_search=' . urlencode($openDocumentsSearch); }
 	print '<section class="kb-source" aria-labelledby="kb-source-heading">';
 	print '<div class="kb-source-top"><span class="kb-eyebrow">' . $langs->trans('KreaBankWorkspaceSelectedLine') . '</span><span class="kb-source-status">' . kreabankStatusLabel((int) $selectedLine['status'], $langs) . '</span></div>';
@@ -1457,7 +1468,7 @@ if (!$selectedLine) {
 	print '<form class="kb-document-search" method="GET" action="' . dol_escape_htmltag($_SERVER['PHP_SELF']) . '">';
 	print (kreabankNavigationHiddenFields($navigationAccountId) . '<input type="hidden" name="workspace" value="1">');
 	print $queueNavigationFields;
-	print '<input type="hidden" name="line_id" value="' . (int) $selectedLine['rowid'] . '">';
+	print '<input type="hidden" name="line_source" value="' . $selectedSource . '"><input type="hidden" name="line_id" value="' . (int) $selectedLine['rowid'] . '">';
 	if ($forceBatchDetect) { print '<input type="hidden" name="force_batch_detect" value="1">'; }
 	print '<input type="hidden" name="search_accounts" value="1"><input type="hidden" name="workflow" value="match">';
 	print '<label for="kb-document-search">' . $langs->trans('KreaBankWorkspaceSearchEntries') . '</label><div><input id="kb-document-search" type="search" name="open_doc_search" value="' . dol_escape_htmltag($openDocumentsSearch) . '"><button type="submit" class="button">' . $langs->trans('Search') . '</button></div></form>';
@@ -1488,7 +1499,7 @@ if (!$selectedLine) {
 	print $queueNavigationFields;
 	print '<input type="hidden" name="token" value="' . newToken() . '">';
 	print '<input type="hidden" name="action" value="reconcile"><input type="hidden" name="search_accounts" value="' . ($searchOtherAccounts ? '1' : '0') . '">';
-	print '<input type="hidden" name="line_id" value="' . ((int) $selectedLine['rowid']) . '">';
+	print '<input type="hidden" name="line_source" value="' . $selectedSource . '"><input type="hidden" name="line_id" value="' . ((int) $selectedLine['rowid']) . '">';
 	print '<input type="hidden" name="open_doc_search" value="' . dol_escape_htmltag($openDocumentsSearch) . '">';
 	if ((int) $forceBatchDetect > 0) {
 		print '<input type="hidden" name="force_batch_detect" value="1">';
