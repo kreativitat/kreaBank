@@ -4,7 +4,8 @@
 
 - Allow signed manual reconciliation of one or more customer credit-note refunds
   on an outgoing bank movement in the reconciliation-list workspace.
-- Expand German translations and localize the import wizard.
+- Complete German translations for KreaBank and the reconciliation list,
+  and localize the import wizard.
 
 ## 1.21.8 — 2026-12-04
 
