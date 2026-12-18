@@ -72,16 +72,12 @@ $params = array('kind'=>$kind, 'mainmenu'=>'bank', 'leftmenu'=>'kreabank_account
 $param = '&' . http_build_query($params, '', '&', PHP_QUERY_RFC3986);
 llxHeader('', $langs->trans('KreaBankAccounts'));
 kreabankPrintWorkspaceNavigation('accounts',$account);
-$newAccount = '';
-if ($user->hasRight('banque','configurer')) {
-	$newAccount = '<a class="button" href="' . dol_buildpath('/compta/bank/card.php?action=create',1) . '">' . $langs->trans('NewFinancialAccount') . '</a>';
-}
 print kreabankBankingFilters('accounts', $accountId, $kind);
 print '<form method="GET" action="' . dol_escape_htmltag($_SERVER['PHP_SELF']) . '">';
 foreach (array_merge($params, array('sortfield'=>$accountSort['field'],'sortorder'=>$accountSort['order'])) as $key=>$value) {
 	if ($key !== 'limit') { print '<input type="hidden" name="' . $key . '" value="' . dol_escape_htmltag((string) $value) . '">'; }
 }
-print_barre_liste($langs->trans('KreaBankAccounts'), $paging['page'], $_SERVER['PHP_SELF'], $param, $accountSort['field'], $accountSort['order'], '', $paging['num'], $total, 'bank', 0, $newAccount, '', $paging['limit'], 0, 0, 1);
+print_barre_liste($langs->trans('KreaBankAccounts'), $paging['page'], $_SERVER['PHP_SELF'], $param, $accountSort['field'], $accountSort['order'], '', $paging['num'], $total, 'bank', 0, '', '', $paging['limit'], 0, 0, 1);
 print '</form>';
 print '<div class="div-table-responsive kb-accounts-scroll"><table class="kb-accounts-table"><tr>';
 foreach ($accountColumns as $field => $label) {
@@ -92,13 +88,20 @@ $count=0;
 while ($row=$db->fetch_object($rows)) {
 	if ($count++ < $paging['offset']) { continue; }
 	if ($count > $paging['offset'] + $paging['limit']) { break; }
-	print '<tr><td><a class="kb-account-name" href="' . dol_escape_htmltag(kreabankNativeEntriesUrl($row->rowid)) . '">' . dol_escape_htmltag($row->ref) . '</a>';
+	$accountWorkspaceUrl = (int) $row->account_type === 2 ? kreabankNativeEntriesUrl($row->rowid) : kreabankBankingUrl('bankstatement', $row->rowid);
+	$pendingUrl = (int) $row->account_type === 2 ? $accountWorkspaceUrl : kreabankBankingUrl('worklist', $row->rowid);
+	print '<tr><td><a class="kb-account-name" href="' . dol_escape_htmltag($accountWorkspaceUrl) . '">' . dol_escape_htmltag($row->ref) . '</a>';
 	print '<small>' . dol_escape_htmltag($row->label) . '</small></td>';
 	print '<td>' . dol_escape_htmltag($row->currency_code) . '</td>';
 	print kreabankAccountFeedCells($row);
 	print '<td class="kb-money">' . kreabankPrice($row->balance) . '</td>';
-	print '<td><a class="kb-count" href="' . dol_escape_htmltag(kreabankWorkspaceUrl('reconcile',$row->rowid)) . '">' . (int) $row->pending_count . '</a></td>';
-	print '<td class="kb-accounts-action-cell"><a class="kb-account-edit" href="' . dol_escape_htmltag(kreabankBankingUrl('card', $row->rowid)) . '" aria-label="' . dol_escape_htmltag($langs->trans('Modify') . ' ' . $row->ref) . '" title="' . dol_escape_htmltag($langs->trans('Modify')) . '">' . img_picto('', 'edit') . '</a></td>';
+	print '<td><a class="kb-count" href="' . dol_escape_htmltag($pendingUrl) . '">' . (int) $row->pending_count . '</a></td>';
+	print '<td class="kb-accounts-action-cell">';
+	if ((int) $row->account_type !== 2) {
+		$statementLabel = $langs->trans('KreaBankBankStatement') . ' ' . $row->ref;
+		print '<a class="kb-account-statement" href="' . dol_escape_htmltag($accountWorkspaceUrl) . '" aria-label="' . dol_escape_htmltag($statementLabel) . '" title="' . dol_escape_htmltag($statementLabel) . '">' . img_picto('', 'fa-file-alt', 'aria-hidden="true"') . '</a>';
+	}
+	print '<a class="kb-account-edit" href="' . dol_escape_htmltag(kreabankBankingUrl('card', $row->rowid)) . '" aria-label="' . dol_escape_htmltag($langs->trans('Modify') . ' ' . $row->ref) . '" title="' . dol_escape_htmltag($langs->trans('Modify')) . '">' . img_picto('', 'edit') . '</a></td>';
 	print '</tr>';
 }
 if (!$total) {

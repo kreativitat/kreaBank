@@ -199,7 +199,7 @@ function renderWorkspaceFixture($case = 'debit', $locale = 'pt_PT', $options = a
 	$batchDetectedAuto = false; $batchDetectedMl = false; $batchDetectWasForced = false; $isLoteBatchLine = in_array($case, array('batch', 'precision'), true);
 	$loteSubsetSuggestion = array(); $lineLinks = array(); $safeScore = 150; $dateTolerance = 3;
 	$_SERVER['PHP_SELF'] = '/synthetic-reconcile';
-	$source = file_get_contents(dirname(__DIR__) . '/reconcile.php');
+	$source = file_get_contents(dirname(__DIR__) . '/line_workspace.inc.php');
 	if (in_array($case, array('batchauto', 'batchml', 'batchkeyword', 'batchforced'), true)) {
 		$selectedLine['fk_statement'] = 1;
 		$service->documents = array();
@@ -246,11 +246,11 @@ foreach (array('otheraccounts','debit','credit','readonly','empty','locked','noe
 	if ($case === 'single') { workspaceCheck((bool) preg_match('/id="kb-next-line"[^>]+ disabled/', $html), 'Single pending line disables Next'); }
 	workspaceCheck(strpos($html, 'data-outstanding="125.5"') !== false, $case . ': raw outstanding retained');
 	workspaceCheck(strpos($html, 'data-currency="EUR"') !== false && strpos($html, 'BANK-TEST') !== false, $case . ': source context');
-	workspaceCheck((strpos($html, 'value="tax_entry"') !== false) === !in_array($case, array('credit','readonly','restricted','limited','unavailable')), $case . ': tax direction/permission restriction');
-	workspaceCheck((strpos($html, 'value="supplier_invoice"') !== false) === !in_array($case, array('credit','readonly','restricted','limited','unavailable')), $case . ': invoice direction/permission restriction');
+	workspaceCheck(strpos($html, 'value="tax_entry"') === false, $case . ': removed tax creation is absent');
+	workspaceCheck(strpos($html, 'data-krea-supplier-modal') === false && strpos($html, 'name="creation_choice"') === false, $case . ': removed supplier creation and choice UI are absent');
 	if ($case === 'readonly') { workspaceCheck(strpos($html, 'id="manualReconcileButton"') === false && strpos($html, 'krea_quick_entry_form_') === false, 'Read-only view must not offer writes'); }
 	if ($case === 'locked') { workspaceCheck(strpos($html, 'name="selected_docs[]"') === false, 'Locked movement must not be selectable'); }
-	if ($case === 'error') { workspaceCheck(strpos($html, 'data-initial-workflow="create"') !== false && strpos($html, 'value="Retained label"') !== false && strpos($html, 'value="supplier_invoice" checked') !== false, 'Failed creation retains workflow, choice and inputs'); }
+	if ($case === 'error') { workspaceCheck(strpos($html, 'data-initial-workflow="create"') !== false && strpos($html, 'value="Retained label"') !== false, 'Failed bank movement creation retains workflow and inputs'); }
 	if ($case === 'success') { workspaceCheck(strpos($html, 'role="status">') !== false && strpos($html, 'Synthetic record created and reconciled') !== false, 'Persistent accessible success state'); }
 }
 $invoiceDocument = array('rowid'=>242,'doc_type'=>'supplier_invoice','ref'=>'INV-SYNTHETIC','amount_open'=>125.5,'thirdparty_name'=>'Synthetic supplier','doc_date'=>'2026-11-03');
@@ -377,10 +377,10 @@ $previousLibxmlErrors = libxml_use_internal_errors(true);
 $manualWarningDom->loadHTML($manualWarningHtml);
 libxml_clear_errors(); libxml_use_internal_errors($previousLibxmlErrors);
 $manualWarningXpath = new DOMXPath($manualWarningDom);
-workspaceCheck($manualWarningXpath->query('//button[@form="kb-document-review-native_bank__242" and not(@disabled)]')->length === 1,
-	'An existing same-account movement has an enabled signed action despite an other-account warning');
-workspaceCheck(strpos($manualWarningHtml,'mantém esse pagamento e a respetiva conta inalterados')!==false,
-	'The native card explains that approval preserves the other payment and account');
+workspaceCheck($manualWarningXpath->query('//button[@form="kb-document-review-native_bank__242" and not(@disabled)]')->length === 0,
+	'An existing same-account movement cannot bypass a wrong-account warning');
+workspaceCheck($manualWarningXpath->query('//button[@disabled and contains(@class,"kb-primary-action")]')->length > 0,
+	'The native card keeps reconciliation visibly disabled until the account warning clears');
 // Initial GET must reveal an already-paid tax in another account without Search.
 $automaticTaxEntry = array('rowid'=>501,'fk_account'=>82,'label'=>'(SocialContributionPayment)',
     'account_ref'=>'WRONG-BANK','dateo'=>'2026-11-03','amount'=>'-125.50','currency_code'=>'EUR',

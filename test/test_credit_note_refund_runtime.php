@@ -23,9 +23,11 @@ class RefundDb {
  public $reconciled = 0, $existingPayment = false, $bankAmount = -200;
  public $converted = false, $queries = array(), $commits = 0, $rollbacks = 0, $payments = array(), $snapshot;
  function prefix() { return 'llx_'; }
+ function escape($value) { return str_replace("'", "''", $value); }
  function query($sql) {
   $this->queries[]=$sql; $rows=[];
-  if (strpos($sql,'societe_remise_except WHERE')!==false) { if ($this->converted) $rows[]=(object)['rowid'=>1]; }
+  if (stripos($sql,'information_schema.tables')!==false) { $rows[]=(object)['nb'=>0]; }
+  elseif (strpos($sql,'societe_remise_except WHERE')!==false) { if ($this->converted) $rows[]=(object)['rowid'=>1]; }
   elseif (strpos($sql,'SELECT rowid FROM llx_paiement')===0) { if($this->existingPayment)$rows[]=(object)['rowid'=>1]; }
   elseif (strpos($sql,'SELECT b.rowid,b.rappro')===0) $rows[]=(object)['rowid'=>99,'rappro'=>$this->reconciled,'amount'=>$this->bankAmount,'currency_code'=>'EUR'];
   elseif (strpos($sql,'SELECT value FROM llx_const')===0) {}
@@ -73,7 +75,7 @@ class RefundNative {
 class RefundUser { function hasRight(...$args) { return true; } }
 class RefundService extends KreaBankService {
  public $line;
- function __construct($db, $native) { $this->db=$db; $this->native=$native; $this->entity=1; $this->user=new RefundUser(); $this->line=array('rowid'=>7,'amount'=>-200,'direction'=>-1,'status'=>0,'bank_account_id'=>1,'allocated_amount'=>0,'currency'=>'EUR'); }
+ function __construct($db, $native) { $this->db=$db; $this->native=$native; $this->matcher=new KreaBankMatcher(); $this->entity=1; $this->user=new RefundUser(); $this->line=array('rowid'=>7,'amount'=>-200,'direction'=>-1,'status'=>0,'bank_account_id'=>1,'allocated_amount'=>0,'currency'=>'EUR'); }
  function review($id, $amount) { return ['line'=>$this->line,'allocation'=>$amount,'suggestion'=>['doc_type'=>'customer_credit_note','doc_id'=>$id,'amount_open'=>-Facture::$rows[$id]['remaining'],'doc_ref'=>'TEST','thirdparty_name'=>'Test','doc_date'=>'2026-11-13 00:00:00']]; }
  function pay($id, $amount) { $refund=Facture::$rows[$id]['type']===2; return $this->createCustomerPaymentForBankLine($this->line,$id,$amount,'',$refund,$refund?$this->review($id,$amount)['suggestion']:null); }
  function approve($links, $review=null) { if($review===null)$review=['line'=>$this->line,'refund_reviews'=>array_map(fn($l)=>$this->review($l['fk_doc'],$l['allocated_amount']),$links)]; return $this->reconcileLine(7,$links,'bulk_manual',0,'',0,null,$review); }
@@ -95,6 +97,8 @@ function invoice($remaining, $type=2) { return array('entity'=>1,'type'=>$type,'
 $db = new RefundDb(); $native = new RefundNative(); $service = new RefundService($db, $native);
 Facture::$rows = array(1=>invoice(-60), 2=>invoice(-140));
 $links = array(array('doc_type'=>'customer_credit_note','fk_doc'=>1,'allocated_amount'=>60), array('doc_type'=>'customer_credit_note','fk_doc'=>2,'allocated_amount'=>140));
+$exactRefund = array('doc_type'=>'customer_credit_note','score'=>200,'details'=>array('amount','ref_exact'));
+check($service->getSafeSuggestion(array($exactRefund),100) === null, 'An exact refund still requires explicit review');
 $service->approve($links);
 check(array_column($db->payments, 'amount') === array(-60.0,-140.0), 'Refund allocations must be native negative payments');
 check(array_column($db->payments, 'bank') === array(99,99), 'Refunds must reuse one existing bank row');

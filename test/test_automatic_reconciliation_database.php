@@ -20,7 +20,8 @@ function dol_string_nospecial($value) { return $value; }
 function getDolGlobalInt($key, $default = 0) { return (int) ($GLOBALS['conf']->global->$key ?? $default); }
 function getDolGlobalString($key, $default = '') { return (string) ($GLOBALS['conf']->global->$key ?? $default); }
 function isModEnabled($name) { return in_array($name, $GLOBALS['draftInvoiceFixtureModules'] ?? array(), true) || ($name === 'tax' && !empty($GLOBALS['taxFixtureEnabled'])) || in_array($name, array('kreabank', 'banque', 'multicompany'), true); }
-function getEntity($name) { return (string) $GLOBALS['conf']->entity; }
+function getEntity($name) { return $name==='societe' && array_key_exists('customerTransferFixtureSocieteEntities',$GLOBALS)
+	? $GLOBALS['customerTransferFixtureSocieteEntities'] : (string) $GLOBALS['conf']->entity; }
 function price2num($value, $round = '') { return (string) $value; }
 function dol_escape_htmltag($value) { return htmlspecialchars((string) $value, ENT_QUOTES, 'UTF-8'); }
 function dol_strlen($value) { return strlen((string) $value); }
@@ -63,12 +64,24 @@ class DoliDB
 }
 class User
 {
+	private $fixtureDb;
 	public $id = 7;
 	public $admin = 1;
 	public $entity = 0;
 	public $socid = 0;
 	public $statut = 1;
 	public $allowed = true;
+	public function __construct($db = null) { $this->fixtureDb = $db; }
+	/** Native Salary::fetch_user() needs the real synthetic employee identity. */
+	public function fetch($id) {
+		$result = $this->fixtureDb->query('SELECT * FROM ' . MAIN_DB_PREFIX . 'user WHERE rowid=' . (int) $id);
+		$row = $result ? $this->fixtureDb->fetch_object($result) : null;
+		if (!$row) { return 0; }
+		foreach ((array) $row as $key=>$value) { $this->$key = $value; }
+		$this->id = (int) $row->rowid;
+		return 1;
+	}
+	public function getFullName($langs) { return trim(($this->firstname ?? '') . ' ' . ($this->lastname ?? '')); }
 	public function loadRights($a = '', $b = 0) {}
 	public function hasRight($a, $b, $c = '') { return $this->allowed; }
 }
@@ -90,6 +103,7 @@ foreach (array('bank_account','bank','bank_url','const','cronjob','paiement','pa
 	}
 }
 $db->query('CREATE TABLE kbauto_entity (rowid INT PRIMARY KEY,active INT NOT NULL)');
+$db->query('CREATE TABLE kbauto_user (rowid INT PRIMARY KEY,login VARCHAR(80))');
 $db->query('INSERT INTO kbauto_entity VALUES (1,1),(2,1),(3,0)');
 $db->query("INSERT INTO kbauto_bank_account (rowid,entity,ref,label,iban_prefix,currency_code,clos,courant,rappro,fk_pays) VALUES (101,1,'TEST A','Test account','GB82WEST12345698765432','EUR',0,1,1,1),(202,2,'TEST B','Other company','DE89370400440532013000','EUR',0,1,1,1),(102,1,'TEST C','Second account','NL91ABNA0417164300','EUR',0,1,1,1)");
 $service = new KreaBankService($db, $user, $langs);
@@ -182,7 +196,8 @@ require_once __DIR__ . '/../class/KreaBankFintableSync.class.php';
 (new KreaBankFintableSync($db))->ensureSchema();
 stageAuto(6, '31.00', 'SOURCE123456', 101, 1, 'fintable'); bankAuto(16, '31.00', 'SOURCE123456');
 checkAuto($service->getAutomaticNativeSuggestion(6, array(101)) === null, 'Feed line without imported source identity rejected');
-$db->query("INSERT INTO kbauto_kreabank_feed_transaction (entity,fk_feed_account,provider_transaction_id,source_uid,financial_hash,content_hash,fk_statement_line,source_payload,status,datec) VALUES (1,1,'tx_test','uid',SHA2('a',256),SHA2('b',256),6,'{}','imported',NOW())");
+$db->query("INSERT INTO kbauto_kreabank_feed_account (rowid,entity,fk_bank_account,workspace_id,provider_account_id,provider_connection_id,iban,currency,status,datec) VALUES (1,1,101,'ws_test','account_test','connection_test','GB82WEST12345698765432','EUR','ready',NOW())");
+$db->query("INSERT INTO kbauto_kreabank_feed_transaction (entity,fk_feed_account,provider_transaction_id,source_uid,financial_hash,content_hash,fk_statement_line,source_payload,status,datec) VALUES (1,1,'tx_test','fixture-6',SHA2('31|2026-11-01|EUR',256),SHA2('b',256),6,'{}','imported',NOW())");
 checkAuto($service->getAutomaticNativeSuggestion(6, array(101)) !== null, 'Confirmed posted feed line eligible');
 $db->query("UPDATE kbauto_kreabank_feed_transaction SET status='review',conflict_payload='{}'");
 checkAuto($service->getAutomaticNativeSuggestion(6, array(101)) === null, 'Known source conflict excluded');

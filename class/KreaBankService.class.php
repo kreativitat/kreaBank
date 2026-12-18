@@ -9,10 +9,22 @@
 
 require_once __DIR__ . '/KreaBankParser.class.php';
 require_once __DIR__ . '/KreaBankMatcher.class.php';
+require_once __DIR__ . '/KreaBankDraftInvoiceReview.class.php';
 require_once __DIR__ . '/KreaBankNativeBankAdapter.class.php';
 require_once __DIR__ . '/KreaBankReconciliationScope.class.php';
 require_once __DIR__ . '/KreaBankTaxReconciliation.class.php';
+require_once __DIR__ . '/KreaBankSalaryPaymentReview.class.php';
+require_once __DIR__ . '/KreaBankCustomerTransfer.class.php';
 require_once __DIR__ . '/KreaBankStatementEvidence.class.php';
+require_once __DIR__ . '/KreaBankExistingMovementException.class.php';
+require_once __DIR__ . '/KreaBankPaymentBatchTrait.php';
+require_once __DIR__ . '/KreaBankWorklistMovementTrait.php';
+require_once __DIR__ . '/KreaBankWorklistSelectionTrait.php';
+require_once __DIR__ . '/KreaBankRuleServiceTrait.php';
+require_once __DIR__ . '/KreaBankWriteOffServiceTrait.php';
+require_once __DIR__ . '/KreaBankAutomaticTpaTrait.php';
+require_once __DIR__ . '/KreaBankOwnTransferTrait.php';
+require_once __DIR__ . '/KreaBankUberSettlementTrait.php';
 require_once __DIR__ . '/../lib/kreabank.lib.php';
 
 /**
@@ -35,6 +47,15 @@ class KreaBankNullLangs
  */
 class KreaBankService
 {
+	use KreaBankPaymentBatchTrait;
+	use KreaBankWorklistMovementTrait;
+	use KreaBankWorklistSelectionTrait;
+	use KreaBankRuleServiceTrait;
+	use KreaBankWriteOffServiceTrait;
+	use KreaBankAutomaticTpaTrait;
+	use KreaBankOwnTransferTrait;
+	use KreaBankUberSettlementTrait;
+
 	/** Legacy samples were repeatedly scaled and cannot be reconstructed safely. */
 	const BATCH_ML_FEATURE_VERSION = 2;
 
@@ -79,6 +100,15 @@ class KreaBankService
 
 	/** @var bool */
 	protected $coreSchemaChecked = false;
+
+	/** @var array<int,int[]> Existing movements the user confirmed as different, per statement line. */
+	private $confirmedExistingMovements = array();
+
+	/** @var KreaBankSalaryPaymentReview|null Read-only native schema availability is request-local. */
+	private $salaryPaymentReviewer;
+
+	/** @var KreaBankCustomerTransfer|null Read-only receipt enrichment is request-local. */
+	private $customerTransferReviewer;
 
 	/** @var array<int,string> */
 	protected $bankCurrencyCache = array();
@@ -126,12 +156,64 @@ class KreaBankService
 		}
 		$this->coreSchemaChecked = true;
 
+		// Table checks are DDL (implicit commit, metadata locks): run them once per
+		// deployed code version instead of on every request.
+		$fingerprint = self::schemaFingerprint();
+		if ($fingerprint !== '' && function_exists('getDolGlobalString')
+			&& hash_equals($fingerprint, (string) getDolGlobalString('KREABANK_SCHEMA_FINGERPRINT'))) {
+			$this->native->markSchemaVerified();
+			$this->importProfileTableChecked = true;
+			$this->reconAuditTableChecked = true;
+			$this->quickEntryTableChecked = true;
+			$this->patternTableChecked = true;
+			$this->batchMlSampleTableChecked = true;
+			return;
+		}
+		if (!empty($this->db->transaction_opened) && function_exists('dol_syslog')) {
+			dol_syslog('KreaBank schema verification requested inside an open transaction', LOG_WARNING);
+		}
+
 		$this->native->ensureSchema();
 		$this->ensureImportProfileTable();
 		$this->ensureReconAuditTable();
 		$this->ensureQuickEntryTable();
 		$this->ensurePatternTable();
 		$this->ensureBatchMlSampleTable();
+
+		// Reached only when every check above completed without an exception.
+		if ($fingerprint !== '' && empty($this->db->transaction_opened) && defined('DOL_DOCUMENT_ROOT')
+			&& is_file(DOL_DOCUMENT_ROOT . '/core/lib/admin.lib.php')) {
+			try {
+				require_once DOL_DOCUMENT_ROOT . '/core/lib/admin.lib.php';
+				$stored = function_exists('dolibarr_set_const')
+					? dolibarr_set_const($this->db, 'KREABANK_SCHEMA_FINGERPRINT', $fingerprint, 'chaine', 0, 'KreaBank verified schema code version', 0) : 0;
+			} catch (Throwable $e) {
+				$stored = 0;
+			}
+			// Not stored: the checks simply run again on the next request, as before.
+			if ($stored <= 0 && function_exists('dol_syslog')) {
+				dol_syslog('KreaBank could not store its verified schema version', LOG_WARNING);
+			}
+		}
+	}
+
+	/**
+	 * Identity of the deployed schema-owning code; changes with every deployment of it.
+	 *
+	 * @return string Empty when the files cannot be inspected (checks then always run).
+	 */
+	public static function schemaFingerprint()
+	{
+		$parts = array();
+		foreach (array(__FILE__, __DIR__ . '/KreaBankNativeBankAdapter.class.php') as $file) {
+			$size = @filesize($file);
+			$time = @filemtime($file);
+			if ($size === false || $time === false) {
+				return '';
+			}
+			$parts[] = basename($file) . ':' . $size . ':' . $time;
+		}
+		return hash('sha256', implode('|', $parts));
 	}
 
 	/**
@@ -897,24 +979,27 @@ class KreaBankService
 				throw new Exception($this->langs->trans('KreaBankImportDeleteNotFound'));
 			}
 
+			// The deletion and its audit commit together.
+			if (!$this->logAudit(
+				'delete_statement',
+				null,
+				null,
+				array(
+					'statement_ref' => $statementRef,
+					'bank_account_id' => $bankAccountId,
+					'deleted_lines' => (int) $result['deleted_lines'],
+					'reconciled_lines' => (int) $result['reconciled_lines'],
+					'native' => 1,
+				)
+			)) {
+				throw new Exception('Failed to record the statement deletion audit');
+			}
+
 			$this->db->commit();
 		} catch (Exception $e) {
 			$this->db->rollback();
 			throw $e;
 		}
-
-		$this->logAudit(
-			'delete_statement',
-			null,
-			null,
-			array(
-				'statement_ref' => $statementRef,
-				'bank_account_id' => $bankAccountId,
-				'deleted_lines' => (int) $result['deleted_lines'],
-				'reconciled_lines' => (int) $result['reconciled_lines'],
-				'native' => 1,
-			)
-		);
 
 		return $result;
 	}
@@ -946,9 +1031,10 @@ class KreaBankService
 	 * @param string|null $anchorDate
 	 * @param int|null $intervalDays
 	 * @param bool $includeReconciledLinked Include linked payments already conciliated in native bank module
+	 * @param bool $includeCustomerTransfers Enrich recorded customer transfers for explicit manual review only
 	 * @return array<int,array<string,mixed>>
 	 */
-	public function getOpenDocuments($direction = 0, $limit = 250, $anchorDate = null, $intervalDays = null, $excludeBankLineId = 0, $bankAccountId = 0, $includeReconciledLinked = true)
+	public function getOpenDocuments($direction = 0, $limit = 250, $anchorDate = null, $intervalDays = null, $excludeBankLineId = 0, $bankAccountId = 0, $includeReconciledLinked = true, $includeCustomerTransfers = false)
 	{
 		$direction = (int) $direction;
 		$limit = max(20, (int) $limit);
@@ -1021,9 +1107,9 @@ class KreaBankService
 			}
 		};
 
-		$appendDocuments($this->getOpenNativeBankDocuments($direction, $limit, $anchorDate, $intervalDays, $excludeNativeLineId, (int) $bankAccountId));
+		$appendDocuments($this->getOpenNativeBankDocuments($direction, $limit, $anchorDate, $intervalDays, $excludeNativeLineId, (int) $bankAccountId, 0, (bool) $includeCustomerTransfers));
 		if ($direction !== 0) {
-			$appendDocuments($this->getOpenNativeBankDocuments(0, $limit, $anchorDate, $intervalDays, $excludeNativeLineId, (int) $bankAccountId));
+			$appendDocuments($this->getOpenNativeBankDocuments(0, $limit, $anchorDate, $intervalDays, $excludeNativeLineId, (int) $bankAccountId, 0, (bool) $includeCustomerTransfers));
 		}
 		if ((new KreaBankAccountPairs($this->db, $this->entity))->mainAccount($bankAccountId)) {
 			return array_values(array_filter($documents, function ($document) use ($bankAccountId) {
@@ -1053,9 +1139,10 @@ class KreaBankService
 	 * @param int|null $intervalDays
 	 * @param int $excludeBankLineId
 	 * @param int $bankAccountId
+	 * @param bool $includeCustomerTransfers Explicit manual review only; unattended candidates stay unchanged
 	 * @return array<int,array<string,mixed>>
 	 */
-	protected function getOpenNativeBankDocuments($direction = 0, $limit = 250, $anchorDate = null, $intervalDays = null, $excludeBankLineId = 0, $bankAccountId = 0, $onlyBankLineId = 0)
+	protected function getOpenNativeBankDocuments($direction = 0, $limit = 250, $anchorDate = null, $intervalDays = null, $excludeBankLineId = 0, $bankAccountId = 0, $onlyBankLineId = 0, $includeCustomerTransfers = false)
 	{
 		$limit = max(20, (int) $limit);
 		$excludeBankLineId = (int) $excludeBankLineId;
@@ -1084,6 +1171,8 @@ class KreaBankService
 		$sql .= ' AND ba.clos = 0';
 		$sql .= ' AND ba.rappro = 1';
 		$sql .= ' AND b.rappro = 0';
+		$sql .= ' AND NOT (' . KreaBankOpeningBalance::historicalSql($this->db, $this->entity, 'ba.rowid', 'b.dateo', 'ba.currency_code') . ')';
+		$sql .= $this->paymentBatchUnclaimedSql();
 		if ($bankAccountId > 0) {
 			$sql .= ' AND b.fk_account = ' . $bankAccountId;
 		}
@@ -1093,6 +1182,7 @@ class KreaBankService
 		if ($onlyBankLineId > 0) { $sql .= ' AND b.rowid = ' . (int) $onlyBankLineId; }
 		// Keep reconciliation focused on imported-vs-native matching, not imported-vs-imported duplicates.
 		$sql .= " AND (m.source_type IS NULL OR m.source_type = '')";
+		$sql .= ' AND NOT EXISTS (SELECT 1 FROM ' . $this->db->prefix() . 'kreabank_statement_line claimed WHERE claimed.entity = ' . ((int) $this->entity) . ' AND claimed.fk_native_bank_line = b.rowid)';
 		if ($direction > 0) {
 			$sql .= ' AND b.amount > 0.0000001';
 		} elseif ($direction < 0) {
@@ -1162,7 +1252,7 @@ class KreaBankService
 			);
 		}
 
-		return $documents;
+		return $includeCustomerTransfers ? $this->customerTransferReview()->enrich($documents) : $documents;
 	}
 
 	/**
@@ -1174,7 +1264,7 @@ class KreaBankService
 	 * @param int|null $intervalDays
 	 * @return array<int,array<string,mixed>>
 	 */
-	protected function getOpenPaymentDocuments($direction = 0, $limit = 250, $anchorDate = null, $intervalDays = null)
+	protected function getOpenPaymentDocuments($direction = 0, $limit = 250, $anchorDate = null, $intervalDays = null, $search = '')
 	{
 		$documents = array();
 		$limit = max(20, (int) $limit);
@@ -1194,15 +1284,17 @@ class KreaBankService
 			$sql .= ' AND NOT EXISTS (SELECT 1 FROM ' . $this->db->prefix() . 'paiement_facture kpl JOIN ' . $this->db->prefix() . 'facture kf ON kf.rowid=kpl.fk_facture WHERE kpl.fk_paiement=p.rowid AND kf.entity<>p.entity)';
 			$sql .= ' AND (p.fk_bank IS NULL OR p.fk_bank = 0)';
 			$sql .= ' AND ABS(p.amount) > 0.0000001';
+			$sql .= $this->worklistDocumentSearchSql($search,"CONCAT_WS(' ',p.ref,p.num_paiement,p.note,f.ref,s.nom,CAST(p.datep AS CHAR))",'p.amount');
 			if (!empty($dateRange['enabled'])) {
 				$sql .= ' AND p.datep >= ' . $this->sqlDate($dateRange['start']);
-				$sql .= ' AND p.datep <= ' . $this->sqlDate($dateRange['end']);
+				$sql .= ' AND p.datep < ' . $this->sqlDate(gmdate('Y-m-d', strtotime($dateRange['end'] . ' UTC') + 86400));
 			}
 			$sql .= ' GROUP BY p.rowid, p.ref, p.num_paiement, p.datep, p.amount, p.note';
 			$sql .= ' ORDER BY p.datep ASC, p.rowid ASC';
 			$sql .= $this->db->plimit($limit, 0);
 
 			$resql = $this->db->query($sql);
+			if (!$resql) { throw new RuntimeException('Unable to load current reconciliation candidates'); }
 			if ($resql) {
 				while ($obj = $this->db->fetch_object($resql)) {
 					$ref = trim((string) (!empty($obj->ref) ? $obj->ref : $obj->num_paiement));
@@ -1238,15 +1330,17 @@ class KreaBankService
 			$sqlf .= ' AND NOT EXISTS (SELECT 1 FROM ' . $this->db->prefix() . 'paiementfourn_facturefourn kpl JOIN ' . $this->db->prefix() . 'facture_fourn kf ON kf.rowid=kpl.fk_facturefourn WHERE kpl.fk_paiementfourn=p.rowid AND kf.entity<>p.entity)';
 			$sqlf .= ' AND (p.fk_bank IS NULL OR p.fk_bank = 0)';
 			$sqlf .= ' AND ABS(p.amount) > 0.0000001';
+			$sqlf .= $this->worklistDocumentSearchSql($search,"CONCAT_WS(' ',p.ref,p.num_paiement,p.note,ff.ref,s.nom,CAST(p.datep AS CHAR))",'p.amount');
 			if (!empty($dateRange['enabled'])) {
 				$sqlf .= ' AND p.datep >= ' . $this->sqlDate($dateRange['start']);
-				$sqlf .= ' AND p.datep <= ' . $this->sqlDate($dateRange['end']);
+				$sqlf .= ' AND p.datep < ' . $this->sqlDate(gmdate('Y-m-d', strtotime($dateRange['end'] . ' UTC') + 86400));
 			}
 			$sqlf .= ' GROUP BY p.rowid, p.ref, p.num_paiement, p.datep, p.amount, p.note';
 			$sqlf .= ' ORDER BY p.datep ASC, p.rowid ASC';
 			$sqlf .= $this->db->plimit($limit, 0);
 
 			$resqlf = $this->db->query($sqlf);
+			if (!$resqlf) { throw new RuntimeException('Unable to load current reconciliation candidates'); }
 			if ($resqlf) {
 				while ($obj = $this->db->fetch_object($resqlf)) {
 					$ref = trim((string) (!empty($obj->ref) ? $obj->ref : $obj->num_paiement));
@@ -1313,6 +1407,7 @@ class KreaBankService
 			$sql .= ' WHERE p.entity = ' . ((int) $this->entity);
 			$sql .= ' AND NOT EXISTS (SELECT 1 FROM ' . $this->db->prefix() . 'paiement_facture kpl JOIN ' . $this->db->prefix() . 'facture kf ON kf.rowid=kpl.fk_facture WHERE kpl.fk_paiement=p.rowid AND kf.entity<>p.entity)';
 			$sql .= ' AND p.fk_bank IS NOT NULL AND p.fk_bank > 0';
+			$sql .= $this->paymentBatchUnclaimedSql();
 			$sql .= ' AND ABS(p.amount) > 0.0000001';
 			if ($bankAccountId > 0) {
 				$sql .= ' AND b.fk_account = ' . $bankAccountId;
@@ -1322,7 +1417,7 @@ class KreaBankService
 			}
 			if (!empty($dateRange['enabled'])) {
 				$sql .= ' AND p.datep >= ' . $this->sqlDate($dateRange['start']);
-				$sql .= ' AND p.datep <= ' . $this->sqlDate($dateRange['end']);
+				$sql .= ' AND p.datep < ' . $this->sqlDate(gmdate('Y-m-d', strtotime($dateRange['end'] . ' UTC') + 86400));
 			}
 			if ($hasTargetAmount) {
 				$sql .= ' AND ABS(ABS(p.amount) - ' . $targetAmountAbs . ') <= 0.01';
@@ -1332,6 +1427,7 @@ class KreaBankService
 			$sql .= $this->db->plimit($limit, 0);
 
 			$resql = $this->db->query($sql);
+			if (!$resql) { throw new RuntimeException('Unable to load current reconciliation candidates'); }
 			if ($resql) {
 				while ($obj = $this->db->fetch_object($resql)) {
 					$ref = trim((string) (!empty($obj->ref) ? $obj->ref : $obj->num_paiement));
@@ -1376,6 +1472,7 @@ class KreaBankService
 			$sqlf .= ' WHERE p.entity = ' . ((int) $this->entity);
 			$sqlf .= ' AND NOT EXISTS (SELECT 1 FROM ' . $this->db->prefix() . 'paiementfourn_facturefourn kpl JOIN ' . $this->db->prefix() . 'facture_fourn kf ON kf.rowid=kpl.fk_facturefourn WHERE kpl.fk_paiementfourn=p.rowid AND kf.entity<>p.entity)';
 			$sqlf .= ' AND p.fk_bank IS NOT NULL AND p.fk_bank > 0';
+			$sqlf .= $this->paymentBatchUnclaimedSql();
 			$sqlf .= ' AND ABS(p.amount) > 0.0000001';
 			if ($bankAccountId > 0) {
 				$sqlf .= ' AND b.fk_account = ' . $bankAccountId;
@@ -1385,7 +1482,7 @@ class KreaBankService
 			}
 			if (!empty($dateRange['enabled'])) {
 				$sqlf .= ' AND p.datep >= ' . $this->sqlDate($dateRange['start']);
-				$sqlf .= ' AND p.datep <= ' . $this->sqlDate($dateRange['end']);
+				$sqlf .= ' AND p.datep < ' . $this->sqlDate(gmdate('Y-m-d', strtotime($dateRange['end'] . ' UTC') + 86400));
 			}
 			if ($hasTargetAmount) {
 				$sqlf .= ' AND ABS(ABS(p.amount) - ' . $targetAmountAbs . ') <= 0.01';
@@ -1395,6 +1492,7 @@ class KreaBankService
 			$sqlf .= $this->db->plimit($limit, 0);
 
 			$resqlf = $this->db->query($sqlf);
+			if (!$resqlf) { throw new RuntimeException('Unable to load current reconciliation candidates'); }
 			if ($resqlf) {
 				while ($obj = $this->db->fetch_object($resqlf)) {
 					$ref = trim((string) (!empty($obj->ref) ? $obj->ref : $obj->num_paiement));
@@ -1438,7 +1536,7 @@ class KreaBankService
 	 * @param bool $draftOnly Review-only drafts; ordinary matching remains validated-only
 	 * @return array<int,array<string,mixed>>
 	 */
-	protected function getOpenInvoiceDocuments($direction = 0, $limit = 250, $anchorDate = null, $intervalDays = null, $draftOnly = false)
+	protected function getOpenInvoiceDocuments($direction = 0, $limit = 250, $anchorDate = null, $intervalDays = null, $draftOnly = false, $search = '', $thirdpartyId = 0)
 	{
 		$documents = array();
 		$limit = max(20, (int) $limit);
@@ -1460,8 +1558,10 @@ class KreaBankService
 			$sql .= " FROM " . $this->db->prefix() . "facture as f";
 			$sql .= ' LEFT JOIN ' . $this->db->prefix() . 'societe as s ON s.rowid = f.fk_soc';
 			$sql .= ' WHERE f.entity = ' . ((int) $this->entity);
+			if ($thirdpartyId > 0) { $sql .= ' AND s.entity=' . $this->entity . ' AND f.fk_soc=' . (int) $thirdpartyId; }
 			$sql .= $draftOnly ? ' AND f.fk_statut = 0 AND f.paye = 0' : ' AND f.fk_statut = 1 AND f.paye = 0';
 			$sql .= ' AND (' . ($draftOnly || $direction > 0 ? $customerReceiptSql : ($direction < 0 ? $customerRefundSql : $customerReceiptSql . ' OR ' . $customerRefundSql)) . ')';
+			$sql .= $this->worklistDocumentSearchSql($search,"CONCAT_WS(' ',f.ref,f.ref_client,s.nom,CAST(f.datef AS CHAR))",'ABS(' . $customerAmountOpenSql . ')');
 			if (!empty($dateRange['enabled'])) {
 				$sql .= ' AND f.datef >= ' . $this->sqlDate($dateRange['start']);
 				$sql .= ' AND f.datef <= ' . $this->sqlDate($dateRange['end']);
@@ -1473,6 +1573,7 @@ class KreaBankService
 			$sql .= $this->db->plimit($limit, 0);
 
 			$resql = $this->db->query($sql);
+			if (!$resql) { throw new RuntimeException('Unable to load current reconciliation candidates'); }
 			if ($resql) {
 				while ($obj = $this->db->fetch_object($resql)) {
 					$amountOpen = (float) $obj->amount_open;
@@ -1486,6 +1587,7 @@ class KreaBankService
 						'ref' => (string) $obj->ref,
 						'ref_client' => (string) $obj->ref_client,
 						'amount_open' => $amountOpen,
+						'amount_open_exact' => (string) $obj->amount_open,
 						'doc_date' => $obj->doc_date,
 						'fk_soc' => (int) $obj->fk_soc,
 						'thirdparty_name' => (string) $obj->thirdparty_name,
@@ -1507,9 +1609,11 @@ class KreaBankService
 			$sqlf .= ' FROM ' . $this->db->prefix() . 'facture_fourn as f';
 			$sqlf .= ' LEFT JOIN ' . $this->db->prefix() . 'societe as s ON s.rowid = f.fk_soc';
 			$sqlf .= ' WHERE f.entity = ' . ((int) $this->entity);
+			if ($thirdpartyId > 0) { $sqlf .= ' AND s.entity=' . $this->entity . ' AND f.fk_soc=' . (int) $thirdpartyId; }
 			$sqlf .= $draftOnly ? ' AND f.fk_statut = 0 AND f.paye = 0' : ' AND f.fk_statut = 1 AND f.paye = 0';
 			$sqlf .= ' AND f.type <> 2';
 			$sqlf .= ' AND ' . $supplierAmountOpenSql . ' > 0.0000001';
+			$sqlf .= $this->worklistDocumentSearchSql($search,"CONCAT_WS(' ',f.ref,f.ref_supplier,s.nom,CAST(f.datef AS CHAR))",$supplierAmountOpenSql);
 			if (!empty($dateRange['enabled'])) {
 				$sqlf .= ' AND f.datef >= ' . $this->sqlDate($dateRange['start']);
 				$sqlf .= ' AND f.datef <= ' . $this->sqlDate($dateRange['end']);
@@ -1521,6 +1625,7 @@ class KreaBankService
 			$sqlf .= $this->db->plimit($limit, 0);
 
 			$resqlf = $this->db->query($sqlf);
+			if (!$resqlf) { throw new RuntimeException('Unable to load current reconciliation candidates'); }
 			if ($resqlf) {
 				while ($obj = $this->db->fetch_object($resqlf)) {
 					$amountOpen = (float) $obj->amount_open;
@@ -1533,6 +1638,7 @@ class KreaBankService
 						'ref' => (string) $obj->ref,
 						'ref_client' => (string) $obj->ref_client,
 						'amount_open' => $amountOpen,
+						'amount_open_exact' => (string) $obj->amount_open,
 						'doc_date' => $obj->doc_date,
 						'fk_soc' => (int) $obj->fk_soc,
 						'thirdparty_name' => (string) $obj->thirdparty_name,
@@ -1600,6 +1706,7 @@ class KreaBankService
 		$read = $customer ? (isModEnabled('invoice') && $this->user->hasRight('facture', 'lire'))
 			: (isModEnabled('supplier_invoice') && $this->user->hasRight('fournisseur', 'facture', 'lire'));
 		if (!$read) { return array(); }
+		$sourceEvidence = $this->bankRuleLineEvidence($line);
 		$documents = $this->getOpenInvoiceDocuments($customer ? 1 : -1, min(120, max(20, (int) $limit)), $anchorDate, $intervalDays, true);
 		$snapshots = $this->draftInvoiceSnapshots($customer ? 'customer_invoice' : 'supplier_invoice', array_column($documents, 'rowid'));
 		$review = array();
@@ -1607,6 +1714,7 @@ class KreaBankService
 			$facts = $snapshots[$doc['rowid']] ?? null;
 			if (!$facts) { continue; }
 			$header = $facts['header'];
+			if (!KreaBankDraftInvoiceReview::relevant($sourceEvidence, $header, $doc['doc_type'], $this->entity, $conf->currency)) { continue; }
 			if ((int) $header->fk_statut !== 0 || !empty($header->paye)
 				|| (!empty($header->multicurrency_code) && strtoupper($header->multicurrency_code) !== strtoupper($line['currency']))
 				|| abs((float) $doc['amount_open'] - (float) $header->total_ttc) > 0.00000001) { continue; }
@@ -1651,6 +1759,9 @@ class KreaBankService
 			if (empty($current[$invoiceId]) || !hash_equals($current[$invoiceId]['snapshot'], (string) $snapshot)) {
 				throw new Exception($this->langs->trans('KreaBankDraftInvoiceChanged'));
 			}
+			if (!KreaBankDraftInvoiceReview::relevant($this->bankRuleLineEvidence($line), $current[$invoiceId]['header'], $docType, $this->entity, $conf->currency)) {
+				throw new Exception('Draft invoice no longer matches the statement amount and identity');
+			}
 			require_once DOL_DOCUMENT_ROOT . ($docType === 'customer_invoice' ? '/compta/facture/class/facture.class.php' : '/fourn/class/fournisseur.facture.class.php');
 			$invoice = $docType === 'customer_invoice' ? new Facture($this->db) : new FactureFournisseur($this->db);
 			if ($invoice->fetch((int) $invoiceId) <= 0 || (int) $invoice->entity !== $this->entity || (int) $invoice->status !== 0
@@ -1682,9 +1793,10 @@ class KreaBankService
 	 * @param int $dateTolerance
 	 * @param int|null $openDocumentsIntervalDays
 	 * @param bool $includeReconciledLinked Include linked payments already conciliated in native bank module
+	 * @param bool $includeCustomerTransfers Explicit manual review only
 	 * @return array<int,array<string,mixed>>
 	 */
-	public function getSuggestionsForLine($lineId, $minScore = 0, $dateTolerance = 3, $openDocumentsIntervalDays = null, $includeReconciledLinked = true)
+	public function getSuggestionsForLine($lineId, $minScore = 0, $dateTolerance = 3, $openDocumentsIntervalDays = null, $includeReconciledLinked = true, $includeCustomerTransfers = false)
 	{
 		$line = $this->getLineById($lineId);
 		if (!$line) {
@@ -1694,7 +1806,7 @@ class KreaBankService
 		$patterns = $this->getPatterns();
 		$documentsCache = array();
 
-		return $this->getSuggestionsForPreparedLine($line, $patterns, (int) $minScore, (int) $dateTolerance, $documentsCache, $openDocumentsIntervalDays, (bool) $includeReconciledLinked);
+		return $this->getSuggestionsForPreparedLine($line, $patterns, (int) $minScore, (int) $dateTolerance, $documentsCache, $openDocumentsIntervalDays, (bool) $includeReconciledLinked, (bool) $includeCustomerTransfers);
 	}
 
 	/**
@@ -1705,9 +1817,10 @@ class KreaBankService
 	 * @param int $dateTolerance
 	 * @param int|null $openDocumentsIntervalDays
 	 * @param bool $includeReconciledLinked Include linked payments already conciliated in native bank module
+	 * @param bool $includeCustomerTransfers Explicit manual review only
 	 * @return array<int,array<int,array<string,mixed>>>
 	 */
-	public function getSuggestionsForLines($lines, $minScore = 0, $dateTolerance = 3, $openDocumentsIntervalDays = null, $includeReconciledLinked = true)
+	public function getSuggestionsForLines($lines, $minScore = 0, $dateTolerance = 3, $openDocumentsIntervalDays = null, $includeReconciledLinked = true, $includeCustomerTransfers = false)
 	{
 		if (!is_array($lines) || empty($lines)) {
 			return array();
@@ -1742,7 +1855,8 @@ class KreaBankService
 				(int) $dateTolerance,
 				$documentsCache,
 				$openDocumentsIntervalDays,
-				(bool) $includeReconciledLinked
+				(bool) $includeReconciledLinked,
+				(bool) $includeCustomerTransfers
 			);
 		}
 
@@ -1759,9 +1873,10 @@ class KreaBankService
 	 * @param array<string,array<int,array<string,mixed>>> $documentsCache
 	 * @param int|null $openDocumentsIntervalDays
 	 * @param bool $includeReconciledLinked Include linked payments already conciliated in native bank module
+	 * @param bool $includeCustomerTransfers Explicit manual review only
 	 * @return array<int,array<string,mixed>>
 	 */
-	protected function getSuggestionsForPreparedLine($line, $patterns, $minScore, $dateTolerance, &$documentsCache, $openDocumentsIntervalDays = null, $includeReconciledLinked = true)
+	protected function getSuggestionsForPreparedLine($line, $patterns, $minScore, $dateTolerance, &$documentsCache, $openDocumentsIntervalDays = null, $includeReconciledLinked = true, $includeCustomerTransfers = false)
 	{
 		$scope = new KreaBankReconciliationScope($this->db, $this->entity);
 		$scope->assertLine($line);
@@ -1770,7 +1885,7 @@ class KreaBankService
 		$direction = (int) (!empty($line['direction']) ? $line['direction'] : 0);
 		$bankAccountId = (int) (!empty($line['bank_account_id']) ? $line['bank_account_id'] : 0);
 		$intervalKey = ($openDocumentsIntervalDays === null ? 'default' : (string) ((int) $openDocumentsIntervalDays));
-		$cacheKey = $direction . '|' . $bankAccountId . '|' . $excludeNativeLineId . '|' . (string) $lineDate . '|' . $intervalKey . '|' . ((int) !empty($includeReconciledLinked));
+		$cacheKey = $direction . '|' . $bankAccountId . '|' . $excludeNativeLineId . '|' . (string) $lineDate . '|' . $intervalKey . '|' . ((int) !empty($includeReconciledLinked)) . '|' . ((int) !empty($includeCustomerTransfers));
 		if (!array_key_exists($cacheKey, $documentsCache)) {
 			$documentsCache[$cacheKey] = $this->getOpenDocuments(
 				$direction,
@@ -1779,7 +1894,8 @@ class KreaBankService
 				$openDocumentsIntervalDays,
 				(int) (!empty($line['rowid']) ? $line['rowid'] : 0),
 				$bankAccountId,
-				(bool) $includeReconciledLinked
+				(bool) $includeReconciledLinked,
+				(bool) $includeCustomerTransfers
 			);
 		}
 
@@ -2121,6 +2237,9 @@ class KreaBankService
 	public function reconcileLine($lineId, $links, $strategy = 'manual', $isAuto = 0, $note = '', $confidenceScore = 0, $automaticAccounts = null, $reviewedRow = null)
 	{
 		$isReviewedBulk = $reviewedRow !== null;
+		$isWriteOff = !empty($reviewedRow['writeoff']);
+		if (($strategy === 'manual_writeoff') !== $isWriteOff || ($isWriteOff && (!in_array($links[0]['doc_type'] ?? '', array('customer_invoice','supplier_invoice'), true)
+			|| !empty($reviewedRow['bank_rule'])))) { throw new RuntimeException('Invoice differences require their explicit signed manual review'); }
 		$isRefundReview = isset($reviewedRow['refund_reviews']);
 		$refundReviews = array();
 		$isSelectedNativeReview = ($reviewedRow['approval_context'] ?? '') === 'selected_native';
@@ -2142,7 +2261,7 @@ class KreaBankService
 				|| self::automaticDecimal($reviewedRow['allocation'] ?? 0) !== ltrim(self::automaticDecimal($reviewedRow['line']['amount'] ?? 0), '-'))) {
 				throw new Exception('Invalid selected native movement review');
 			}
-			if ($strategy !== 'bulk_manual' || (int) $isAuto !== 0 || $automaticAccounts !== null || (!$isRefundReview && count($links) !== 1)
+			if ($strategy !== ($isWriteOff ? 'manual_writeoff' : 'bulk_manual') || (int) $isAuto !== 0 || $automaticAccounts !== null || (!$isRefundReview && count($links) !== 1)
 				|| !$this->user->hasRight('kreabank', 'reconciliation', 'write')
 				|| (!$this->user->hasRight('banque', 'modifier') && !$this->user->hasRight('banque', 'consolidate'))
 				|| (int) ($reviewedRow['line']['rowid'] ?? 0) !== (int) $lineId) {
@@ -2157,7 +2276,8 @@ class KreaBankService
 				if (kreabankBulkReviewLineFacts($row['line'] ?? array()) !== kreabankBulkReviewLineFacts($reviewedRow['line'])
 					|| (string) ($row['suggestion']['doc_type'] ?? '') !== (string) ($link['doc_type'] ?? '')
 					|| (int) ($row['suggestion']['doc_id'] ?? 0) !== (int) ($link['fk_doc'] ?? 0)
-					|| abs((float) ($row['allocation'] ?? 0) - (float) ($link['allocated_amount'] ?? 0)) > 0.00000001
+					|| ($isWriteOff ? KreaBankDecimal::compare($row['allocation'] ?? '0', $link['allocated_amount'] ?? '0') !== 0
+						: abs((float) ($row['allocation'] ?? 0) - (float) ($link['allocated_amount'] ?? 0)) > 0.00000001)
 					|| ($isRefundReview && (($link['doc_type'] ?? '') !== 'customer_credit_note' || !empty($row['approval_context'])))) {
 					throw new Exception('Invalid manual bank reconciliation review');
 				}
@@ -2251,6 +2371,7 @@ class KreaBankService
 			throw new Exception('Failed to start database transaction');
 		}
 		$companyLinks = array();
+		$writeOffAudit = null;
 		try {
 			$this->transferRows('SELECT rowid FROM ' . $this->db->prefix() . 'bank_account WHERE entity=' . $this->entity . ' AND rowid=' . (int) $line['bank_account_id'] . ' FOR UPDATE');
 			// Serialize scheduled and manual claims on the same staged record.
@@ -2282,12 +2403,12 @@ class KreaBankService
 					|| (bool) $accountReview !== !empty($reviewedRow['other_account_warning']))) {
 					throw new Exception($this->langs->trans('KreaBankBulkMatchReviewChanged', '1'));
 				}
-				if ($accountReview && !$isSelectedNativeReview) {
+				if ($accountReview) {
 					throw new Exception($this->langs->trans('KreaBankAccountReviewTitle'));
 				}
 			}
 			if ($isAutomaticNative) {
-				$fresh = $this->getAutomaticNativeSuggestion((int) $lineId, (array) $automaticAccounts);
+				$fresh = $this->getAutomaticNativeSuggestion((int) $lineId, (array) $automaticAccounts, true);
 				if (!$fresh || (int) $fresh['suggestion']['doc_id'] !== (int) $selectedNativeBankLink['fk_doc']) {
 					throw new Exception('Automatic match changed or needs manual review');
 				}
@@ -2297,6 +2418,24 @@ class KreaBankService
 				$links[0]['match_reasons'] = $fresh['suggestion']['details'];
 			}
 			$scope->assertLine($line);
+			if ($isReviewedBulk) { $this->assertWorklistSelectionReview($reviewedRow, $line); }
+			if ($isReviewedBulk && isset($reviewedRow['suggestion']['customer_transfer'])) {
+				$displayed=$reviewedRow['suggestion']['customer_transfer'];
+				if ($selectedNativeBankLink===null || ($reviewedRow['suggestion']['doc_type']??'')!=='native_bank'
+					|| !KreaBankCustomerTransfer::matchesSource($displayed,$line)) {
+					throw new DomainException('The recorded customer transfer no longer matches this statement');
+				}
+				$metadata=$this->customerTransferReview()->metadataForBankIds(array((int)$selectedNativeBankLink['fk_doc']),true);
+				if (($metadata[(int)$selectedNativeBankLink['fk_doc']]??null)!==$displayed) {
+					throw new DomainException('The recorded customer transfer changed; review it again');
+				}
+			}
+			if ($isReviewedBulk) { $this->assertBankRuleReview($reviewedRow, $line); }
+			if ($isWriteOff) { $reviewedRow = $this->revalidateWriteOffReview($reviewedRow, $line); }
+			if (!empty($line['fk_statement']) && $this->paymentBatchMapsAvailable()) {
+				$active = $this->transferRows('SELECT rowid FROM ' . $this->db->prefix() . 'kreabank_payment_batch WHERE entity=' . $this->entity . ' AND active_statement_line=' . (int) $line['rowid'] . ' FOR UPDATE');
+				if ($active) { throw new DomainException('An active payment batch already owns this statement line'); }
+			}
 			foreach ($links as $link) {
 				$scope->assertDocument((string) $link['doc_type'], (int) $link['fk_doc'], (int) $line['bank_account_id']);
 			}
@@ -2320,8 +2459,26 @@ class KreaBankService
 			} else {
 				$taxModeCode = in_array($links[0]['doc_type'], array('tax','payment_tax'), true)
 					? (new KreaBankTaxReconciliation($this->db, $this->user, $this->entity))->paymentModeCode((int) ($reviewedRow['suggestion']['tax_payment_mode_id'] ?? 0)) : '';
-				$nativeLineId = $this->resolveNativeLineIdFromStatementLine($line, true, $taxModeCode);
+				$ruleCreation = $reviewedRow['rule_creation'] ?? array();
+				if ($ruleCreation) {
+					if ($taxModeCode !== '' || !empty($line['native_bank_line_id']) || $ruleCreation['type'] !== 'quick_entry'
+						|| !isset(KreaBankNativeBankAdapter::activePaymentModes($this->db, true)[$ruleCreation['payment_mode']])) {
+						throw new RuntimeException('Rule entry requires a new movement and its explicit active payment mode');
+					}
+					$taxModeCode = $ruleCreation['payment_mode'];
+				}
+				$this->assertReviewedExistingMovementsForCreation($line);
+				$nativeLineId = $ruleCreation
+					? (int) $this->native->ensureNativeLineForStatementLine((int) $line['rowid'], false, false, '', $taxModeCode, $ruleCreation)
+					: $this->resolveNativeLineIdFromStatementLine($line, true, $taxModeCode);
 				$nativeLine = $this->buildNativeLineContext($line, $nativeLineId);
+				if ($ruleCreation) {
+					$persisted = $this->transferRows('SELECT b.amount FROM ' . $this->db->prefix() . 'bank b JOIN ' . $this->db->prefix()
+						. 'bank_account ba ON ba.rowid=b.fk_account WHERE ba.entity=' . $this->entity . ' AND ba.rowid=' . (int) $line['bank_account_id'] . ' AND b.rowid=' . $nativeLineId);
+					if (count($persisted) !== 1 || KreaBankDecimal::compare((string) $persisted[0]->amount, $ruleCreation['source_amount']) !== 0) {
+						throw new RuntimeException('Native rule-entry amount differs from the reviewed source');
+					}
+				}
 			}
 			if ($isReviewedBulk && ($selectedNativeBankLink !== null || $selectedLinkedPaymentBankLink !== null)) {
 				$selectedBankLine = $this->native->getBankLineById($nativeLineId);
@@ -2350,7 +2507,7 @@ class KreaBankService
 			}
 
 			foreach ($links as $link) {
-				$allocatedAmount = abs((float) price2num((string) $link['allocated_amount'], 'MU'));
+				$allocatedAmount = $isWriteOff ? KreaBankDecimal::abs($link['allocated_amount']) : abs((float) price2num((string) $link['allocated_amount'], 'MU'));
 				if ($allocatedAmount <= 0.00001) {
 					continue;
 				}
@@ -2411,6 +2568,7 @@ class KreaBankService
 					}
 				} elseif ($docType === 'customer_invoice' || $docType === 'customer_credit_note') {
 					$created = $this->createCustomerPaymentForBankLine($nativeLine, $docId, $allocatedAmount, (string) $note, $docType === 'customer_credit_note', $refundReviews[$docId] ?? null);
+					if ($isWriteOff) { $writeOffAudit = $this->completeWriteOffReview($reviewedRow, $created, $nativeLine); }
 					$createdPaymentLabel = '#' . ((int) $created['payment_id']);
 					$resLink = $this->native->addLineLink(
 						$nativeLineId,
@@ -2432,6 +2590,7 @@ class KreaBankService
 					}
 				} elseif ($docType === 'supplier_invoice') {
 					$created = $this->createSupplierPaymentForBankLine($nativeLine, $docId, $allocatedAmount, (string) $note);
+					if ($isWriteOff) { $writeOffAudit = $this->completeWriteOffReview($reviewedRow, $created, $nativeLine); }
 					$createdPaymentLabel = '#' . ((int) $created['payment_id']);
 					$resLink = $this->native->addLineLink(
 						$nativeLineId,
@@ -2455,7 +2614,7 @@ class KreaBankService
 					$resLink = $this->native->addLineLink(
 						$nativeLineId,
 						$docId,
-						DOL_URL_ROOT . '/custom/kreabank/reconcile.php?quick_entry_id=',
+						DOL_URL_ROOT . '/custom/kreabank/reconciliationlist.php?workspace=1&quick_entry_id=',
 						'QuickEntry #' . $docId,
 						'quick_entry'
 					);
@@ -2477,12 +2636,21 @@ class KreaBankService
 				);
 			}
 
-			$this->finalizeNativeReconciliation($line, $nativeLineId, $outstanding, $isReviewedBulk ? $reviewSource : null,
+			if ($isReviewedBulk) { $this->recordBankRuleReview($reviewedRow, $line); }
+			$this->finalizeNativeReconciliation($line, $nativeLineId, $isWriteOff ? $reviewedRow['allocation'] : $outstanding, $isReviewedBulk ? $reviewSource : null,
 				($isAutomaticNative || $isReviewedBulk) ? array(
 					'strategy' => $strategy, 'is_auto' => (int) $isAuto, 'confidence_score' => $confidenceScore,
 					'links' => $links, 'native' => 1, 'native_bank_line_id' => $nativeLineId,
-				) + ($isSelectedNativeReview ? array('approval_context'=>'selected_native',
-					'other_account_warning'=>!empty($reviewedRow['other_account_warning'])) : array()) : null);
+				) + ($writeOffAudit ? array('source'=>$reviewSource, 'writeoff'=>$writeOffAudit) : array())
+				+ (!empty($reviewedRow['bank_rule']) ? array('bank_rule'=>$reviewedRow['bank_rule'], 'bank_rule_target'=>$reviewedRow['bank_rule_target'] ?? null, 'rule_creation'=>$reviewedRow['rule_creation'] ?? null) : array())
+				+ ($isSelectedNativeReview ? array('approval_context'=>'selected_native',
+					'other_account_warning'=>!empty($reviewedRow['other_account_warning'])) : array()) : null,
+				$isReviewedBulk ? $this->bankRuleCategory($reviewedRow) : 0);
+			if ($isReviewedBulk) { $this->clearWorklistSelectionDraft($reviewedRow, $line); }
+			if ($writeOffAudit && !$this->logAudit('manual_writeoff', (int) $line['rowid'], (int) $line['rowid'],
+				array('source'=>$reviewSource, 'native_bank_line_id'=>$nativeLineId, 'writeoff'=>$writeOffAudit))) {
+				throw new RuntimeException('Failed to persist invoice difference audit');
+			}
 			if (!$this->db->commit()) {
 				throw new Exception('Failed to commit bank reconciliation; inspect its status before retrying');
 			}
@@ -2541,68 +2709,6 @@ class KreaBankService
 		return (int) $line['rowid'];
 	}
 
-	/**
-	 * Skip one bank line by marking it as deferred (status=3) without conciliation.
-	 *
-	 * @param int $lineId
-	 * @param string $reason
-	 * @return bool
-	 */
-	public function skipLine($lineId, $reason = '')
-	{
-		$line = $this->getLineById($lineId);
-		if (!$line) {
-			throw new Exception('Unknown bank line');
-		}
-		if ((int) $line['status'] === 2) {
-			throw new Exception('Bank line already reconciled');
-		}
-		if ((int) $line['status'] === 3) {
-			return true;
-		}
-
-		$reason = trim((string) $reason);
-		$nativeLineId = 0;
-		if (!$this->db->begin()) {
-			throw new Exception('Failed to start database transaction');
-		}
-		try {
-			$nativeLineId = $this->resolveNativeLineIdFromStatementLine($line, false);
-			if ($reason !== '' && $nativeLineId > 0) {
-				$existingNote = trim((string) $line['native_note']);
-				$newNote = trim(($existingNote !== '' ? $existingNote . "\n" : '') . 'KreaBank skip: ' . $reason);
-				$sql = 'UPDATE ' . $this->db->prefix() . 'bank SET note = ' . $this->sqlText($newNote);
-				$sql .= ' WHERE rowid = ' . $nativeLineId;
-				if (!$this->db->query($sql)) {
-					throw new Exception($this->db->lasterror());
-				}
-			}
-
-			$markSkipped = $this->native->markStatementLineSkipped((int) $line['rowid'], $nativeLineId);
-			if (!$markSkipped) {
-				throw new Exception('Failed to mark statement line as skipped');
-			}
-
-			$this->db->commit();
-		} catch (Exception $e) {
-			$this->db->rollback();
-			throw $e;
-		}
-
-		$this->logAudit(
-			'skip',
-			(int) $line['rowid'],
-			(int) $line['rowid'],
-			array(
-				'reason' => $reason,
-				'native' => 1,
-				'mode' => 'manual_skip',
-				'native_bank_line_id' => $nativeLineId,
-			)
-		);
-
-		return true;
-	}
 
 	/**
 	 * Preview one staged line using only existing native movements and the shared matcher.
@@ -2612,7 +2718,7 @@ class KreaBankService
 	 * @param int[] $accountIds Company-owned accounts selected by the administrator
 	 * @return array|null
 	 */
-	public function getAutomaticNativeSuggestion($lineId, $accountIds)
+	public function getAutomaticNativeSuggestion($lineId, $accountIds, $lock = false)
 	{
 		$this->assertAutomaticActor();
 		if ($this->getPaymentAccountReview($lineId, $accountIds)) { return null; }
@@ -2621,13 +2727,14 @@ class KreaBankService
 			return null;
 		}
 		// Eligibility is checked on raw persisted amounts; file mapping repair must not select an automatic match.
-		$sql = 'SELECT l.amount FROM ' . $this->db->prefix() . 'kreabank_statement_line l'
+		$sql = 'SELECT l.amount,s.source_type FROM ' . $this->db->prefix() . 'kreabank_statement_line l'
 			. ' INNER JOIN ' . $this->db->prefix() . 'kreabank_statement s ON s.rowid=l.fk_statement AND s.entity=l.entity'
 			. ' INNER JOIN ' . $this->db->prefix() . 'bank_account ba ON ba.rowid=s.bank_account_id AND ba.entity=l.entity'
 			. ' WHERE l.entity=' . $this->entity . ' AND l.rowid=' . (int) $lineId
 			. ' AND l.status=0 AND l.is_duplicate=0 AND l.allocated_amount=0 AND l.amount<>0'
 			. ' AND l.fk_native_bank_line IS NULL AND ba.clos=0 AND ba.rappro=1 AND ba.courant<>2'
 			. ' AND l.currency=ba.currency_code AND ba.rowid IN (' . implode(',', $ids) . ')';
+		$sql .= ' AND NOT (' . KreaBankOpeningBalance::historicalSql($this->db, $this->entity, 'ba.rowid', 'l.operation_date', 'l.currency') . ')';
 		$feedExists = $this->tableExists($this->db->prefix() . 'kreabank_feed_transaction');
 		if ($feedExists) {
 			$sql .= " AND (s.source_type<>'fintable' OR EXISTS (SELECT ft.rowid FROM " . $this->db->prefix()
@@ -2640,7 +2747,7 @@ class KreaBankService
 			throw new Exception($this->db->lasterror());
 		}
 		$raw = $this->db->fetch_object($res);
-		if (!$raw) {
+		if (!$raw || ($raw->source_type === 'fintable' && !$this->automaticFeedEvidenceValid((int) $lineId, $lock))) {
 			return null;
 		}
 		$line = $this->native->getStatementLineById((int) $lineId);
@@ -2710,7 +2817,7 @@ class KreaBankService
 	}
 
 	/**
-	 * Possible invoice payments recorded in another owned account. Read-only:
+	 * Possible invoice, salary and tax payments recorded in another owned account. Read-only:
 	 * these are review evidence, never cross-account reconciliation candidates.
 	 * $lineId is explicitly a staging ID; source accounts must be selected by the caller.
 	 */
@@ -2730,6 +2837,7 @@ class KreaBankService
 		if (!$rows) { return null; }
 		$line = $this->native->getStatementLineById((int) $lineId);
 		if (!$line || self::automaticDecimal($rows[0]->amount) !== self::automaticDecimal($line['amount'])) { return null; }
+		$line['amount_decimal'] = self::automaticDecimal($rows[0]->amount);
 		$date = (string) $line['operation_date'];
 		if (!preg_match('/^([0-9]{4})-([0-9]{2})-([0-9]{2})$/D', $date, $parts)
 			|| !checkdate((int) $parts[2], (int) $parts[3], (int) $parts[1])) { return null; }
@@ -2752,8 +2860,8 @@ class KreaBankService
 			. " JOIN {$p}{$paymentTable} p ON p.fk_bank=b.rowid AND p.entity=ba.entity"
 			. ' WHERE ba.entity=' . $this->entity . ' AND b.fk_account<>' . (int) $line['bank_account_id']
 			. ' AND ba.currency_code=' . $this->sqlText($line['currency'])
-			. ' AND b.amount=' . self::automaticDecimal($rows[0]->amount)
-			. ' AND p.amount>0 AND p.amount=ABS(b.amount) AND b.dateo>=' . $this->sqlDate($range['start'])
+			. ' AND CAST(b.amount AS DECIMAL(24,8))=' . self::automaticDecimal($rows[0]->amount)
+			. ' AND p.amount>0 AND CAST(p.amount AS DECIMAL(24,8))=ABS(CAST(b.amount AS DECIMAL(24,8))) AND b.dateo>=' . $this->sqlDate($range['start'])
 			. ' AND b.dateo<' . $this->sqlDate(gmdate('Y-m-d', strtotime($range['end'] . ' UTC') + 86400))
 			. " AND EXISTS (SELECT 1 FROM {$p}{$linkTable} pf JOIN {$p}{$invoiceTable} f ON f.rowid=pf.{$invoiceKey}"
 			. " WHERE pf.{$paymentKey}=p.rowid AND f.entity=p.entity AND f.type<>2)"
@@ -2787,7 +2895,7 @@ class KreaBankService
 				'payment_type'=>$supplier ? 'payment_supplier' : 'payment','reference'=>$reference,
 				'amount'=>(string) $payment->amount,'date'=>$payment->dateo,'reconciled'=>(bool) $payment->rappro);
 		}
-		$taxPayments = (new KreaBankTaxReconciliation($this->db, $this->user, $this->entity))->accountReview($line, $range);
+		$taxPayments = (new KreaBankTaxReconciliation($this->db, $this->user, $this->entity))->accountReview($line, $range, $taxTruncated);
 		foreach ($taxPayments as $payment) {
 			if ($policy->mainAccount((int) $payment->fk_account)) { continue; }
 			$candidates[] = array('bank_line_id'=>(int) $payment->rowid,'bank_account_id'=>(int) $payment->fk_account,
@@ -2796,10 +2904,72 @@ class KreaBankService
 				'payment_type'=>'payment_tax','reference'=>$payment->libelle,'amount'=>(string) $payment->amount,
 				'date'=>$payment->dateo,'reconciled'=>(bool) $payment->rappro);
 		}
-		$truncated = count($payments) >= 101 || count($taxPayments) >= 101;
+		$salaryPayments = $this->salaryPaymentReview()->accountReview($line, $range, $salaryTruncated);
+		foreach ($salaryPayments as $payment) {
+			if ($policy->mainAccount((int) $payment['fk_account'])) { continue; }
+			$candidates[] = array('bank_line_id'=>(int) $payment['rowid'],'bank_account_id'=>(int) $payment['fk_account'],
+				'account_ref'=>$payment['account_ref'],'account_label'=>$payment['account_label'],'payment_id'=>(int) $payment['payment_id'],
+				'payment_ref'=>trim((string) $payment['num_payment']) ?: (trim((string) $payment['salary_ref']) ?: '#' . $payment['payment_id']),
+				'payment_type'=>'payment_salary','reference'=>$payment['identity'],'amount'=>(string) $payment['amount'],'date'=>$payment['dateo'],
+				'reconciled'=>(bool) $payment['rappro'],'parent_type'=>'salary','parent_id'=>(int) $payment['salary_id'],'parent_label'=>$payment['salary_label']);
+		}
+		$truncated = count($payments) >= 101 || $taxTruncated || $salaryTruncated;
 		// A truncated search is itself a review condition; never assume there are no conflicts.
 		return $candidates || $truncated
 			? array('line'=>$line,'candidates'=>$candidates,'truncated'=>$truncated) : null;
+	}
+
+	/**
+	 * List-only manual account advice. Amount/date evidence never enters the strong
+	 * payment review, matcher, automatic runner or unattended reconciliation.
+	 */
+	public function getWorklistPaymentAccountReview($stagingId, $accountIds)
+	{
+		$this->assertAutomaticActor(true);
+		$strong = $this->getPaymentAccountReview($stagingId, $accountIds);
+		if ($strong) { return $strong; }
+		$id = (int) $stagingId; $p = $this->db->prefix();
+		$allowed = array_values(array_filter(array_map('intval',(array) $accountIds),static function ($value) { return $value > 0; }));
+		if (!$allowed || $id <= 0) { return null; }
+		$source = $this->transferRows("SELECT l.rowid,CAST(l.amount AS DECIMAL(24,8)) AS amount,l.operation_date,l.currency,s.bank_account_id"
+			. " FROM {$p}kreabank_statement_line l JOIN {$p}kreabank_statement s ON s.rowid=l.fk_statement AND s.entity=l.entity"
+			. " JOIN {$p}bank_account a ON a.rowid=s.bank_account_id AND a.entity=s.entity WHERE l.entity=" . $this->entity . " AND l.rowid=$id"
+			. ' AND a.rowid IN (' . implode(',',$allowed) . ') AND a.clos=0 AND a.rappro=1 AND a.courant<>2'
+			. ' AND l.status=0 AND l.is_duplicate=0 AND l.allocated_amount=0 AND l.fk_native_bank_line IS NULL AND l.amount<>0'
+			. ' AND l.currency=a.currency_code AND l.currency=s.currency');
+		if (count($source) !== 1) { return null; }
+		$source = (array) $source[0]; $amount = KreaBankPaymentBatchDecimal::normalize($source['amount']);
+		$day = substr((string) $source['operation_date'],0,10);
+		if (!preg_match('/^([0-9]{4})-([0-9]{2})-([0-9]{2})$/D',$day,$parts) || !checkdate((int) $parts[2],(int) $parts[3],(int) $parts[1])) { return null; }
+		$other = $this->searchOtherAccountMovements($id);
+		$truncated = count($other) >= 101; $candidates = array();
+		foreach ($other as $row) {
+			if (KreaBankPaymentBatchDecimal::normalize((string) $row['amount']) !== $amount || substr((string) $row['dateo'],0,10) !== $day) { continue; }
+			$nativeId = (int) $row['rowid'];
+			$candidates[$nativeId] = array('bank_line_id'=>$nativeId,'bank_account_id'=>(int) $row['fk_account'],'account_ref'=>$row['account_ref'],
+				'account_label'=>$row['account_label'],'payment_id'=>$nativeId,'payment_type'=>'native_bank',
+				'payment_ref'=>trim((string) ($row['payment_refs'] ?: $row['num_chq'])) ?: '#' . $nativeId,
+				'reference'=>$row['label'],'amount'=>$amount,'date'=>$row['dateo'],'reconciled'=>(bool) $row['rappro'],'can_move'=>(bool) $row['can_move']);
+		}
+		if (!$candidates && !$truncated) { return null; }
+		// A real same-account reconciliation choice wins over a mere amount/date coincidence elsewhere.
+		$own = $this->transferRows("SELECT b.rowid FROM {$p}bank b JOIN {$p}bank_account a ON a.rowid=b.fk_account WHERE a.entity=" . $this->entity
+			. ' AND b.fk_account=' . (int) $source['bank_account_id'] . ' AND a.currency_code=' . $this->sqlText($source['currency'])
+			. " AND CAST(b.amount AS DECIMAL(24,8))=$amount AND b.dateo>=" . $this->sqlText($day)
+			. ' AND b.dateo<' . $this->sqlText(gmdate('Y-m-d',strtotime($day . ' UTC')+86400)) . ' AND b.rappro=0 ORDER BY b.rowid' . $this->db->plimit(101));
+		$line = $this->getBulkReviewLine($id,'staged');
+		if (!$line) { return null; }
+		foreach (array_slice($own,0,100) as $row) {
+			$documents = $this->getOpenNativeBankDocuments($amount[0] === '-' ? -1 : 1,20,null,0,0,(int) $source['bank_account_id'],(int) $row->rowid);
+			if (count($documents) !== 1 || KreaBankPaymentBatchDecimal::normalize($documents[0]['amount_decimal']) !== $amount
+				|| $documents[0]['currency'] !== $source['currency'] || substr((string) $documents[0]['doc_date'],0,10) !== $day) { continue; }
+			(new KreaBankReconciliationScope($this->db,$this->entity))->assertDocument('native_bank',(int) $row->rowid,(int) $source['bank_account_id']);
+			return null;
+		}
+		$truncated = $truncated || count($own) >= 101;
+		$line['amount_decimal'] = $amount;
+		return array('line'=>$line,'evidence'=>'amount_date','status'=>$truncated ? 'truncated' : (count($candidates) === 1 ? 'unique' : 'ambiguous'),
+			'candidates'=>array_values($candidates),'truncated'=>$truncated);
 	}
 
 	/** Reload a corrected movement through the ordinary same-account candidate projection. */
@@ -2811,7 +2981,7 @@ class KreaBankService
 		$scope = new KreaBankReconciliationScope($this->db, $this->entity);
 		$scope->assertLine($line);
 		$scope->assertDocument('native_bank', (int) $bankLineId, (int) $line['bank_account_id']);
-		$rows = $this->getOpenNativeBankDocuments((int) $line['direction'], 20, null, 0, 0, (int) $line['bank_account_id'], (int) $bankLineId);
+		$rows = $this->getOpenNativeBankDocuments((int) $line['direction'], 20, null, 0, 0, (int) $line['bank_account_id'], (int) $bankLineId, true);
 		$rows = (new KreaBankTaxReconciliation($this->db, $this->user, $this->entity))->decorateMovements($rows);
 		return $rows ? $rows[0] : null;
 	}
@@ -2828,8 +2998,12 @@ class KreaBankService
 		$policy = new KreaBankAccountPairs($this->db, $this->entity);
 		if ($policy->mainAccount((int) $line['bank_account_id'])) { return array(); }
 		$taxRead = (int) (new KreaBankTaxReconciliation($this->db, $this->user, $this->entity))->canRead();
+		$salary = $this->salaryPaymentReview();
+		$salaryAvailable = $salary->available();
+		$salaryReadable = $salaryAvailable && $salary->readableSql('s.fk_user') !== '0=1';
+		$salaryUserLink = $salaryAvailable ? "EXISTS (SELECT 1 FROM {$p}payment_salary ps JOIN {$p}salary s ON s.rowid=ps.fk_salary AND s.entity=ba.entity WHERE ps.fk_bank=b.rowid AND ps.entity=ba.entity AND s.fk_user=u.url_id)" : '0=1';
 		$sql = "SELECT b.rowid,b.fk_account,b.amount,b.dateo,b.datev,b.label,b.num_chq,b.rappro,b.fk_bordereau,b.fk_type,"
-			. " ba.ref AS account_ref,ba.currency_code,l.amount AS source_amount,l.operation_date AS source_date,l.currency AS source_currency,"
+			. " ba.ref AS account_ref,ba.label AS account_label,ba.currency_code,l.amount AS source_amount,l.operation_date AS source_date,l.currency AS source_currency,"
 			. " l.description AS source_description,l.payment_reference AS source_reference,l.bank_reference AS source_bank_reference,l.counterparty_name AS source_counterparty,"
 			. " (SELECT GROUP_CONCAT(CONCAT_WS(' ',u.label,cp.ref,cp.num_paiement,sp.ref,sp.num_paiement) SEPARATOR ' ')"
 			. " FROM {$p}bank_url u LEFT JOIN {$p}paiement cp ON u.type='payment' AND cp.rowid=u.url_id AND cp.entity=ba.entity AND cp.fk_bank=b.rowid"
@@ -2847,8 +3021,8 @@ class KreaBankService
 			. " NOT EXISTS (SELECT 1 FROM {$p}paiementcharge pc WHERE pc.fk_bank=b.rowid AND (pc.amount<=0 OR pc.amount<>ABS(b.amount))) AS tax_coherent,"
 			. " (SELECT SHA2(GROUP_CONCAT(CONCAT_WS(':',pc.rowid,pc.fk_charge,pc.amount,pc.datep,pc.num_paiement,pc.fk_typepaiement,t.entity,t.fk_type,t.fk_mode_reglement,t.paye,t.fk_user,t.amount,t.libelle) ORDER BY pc.rowid),256)"
 			. " FROM {$p}paiementcharge pc JOIN {$p}chargesociales t ON t.rowid=pc.fk_charge WHERE pc.fk_bank=b.rowid) AS tax_facts,"
-			. " EXISTS (SELECT 1 FROM {$p}bank_url u WHERE u.fk_bank=b.rowid AND u.type NOT IN ('payment','payment_supplier','company','payment_sc','sc')"
-			. " AND NOT (u.type='user' AND EXISTS (SELECT 1 FROM {$p}paiementcharge pc JOIN {$p}chargesociales t ON t.rowid=pc.fk_charge AND t.entity=ba.entity WHERE pc.fk_bank=b.rowid AND t.fk_user=u.url_id))) AS special_links"
+			. " EXISTS (SELECT 1 FROM {$p}bank_url u WHERE u.fk_bank=b.rowid AND u.type NOT IN ('payment','payment_supplier','company','payment_sc','sc'" . ($salaryAvailable ? ",'payment_salary'" : '') . ")"
+			. " AND NOT (u.type='user' AND (EXISTS (SELECT 1 FROM {$p}paiementcharge pc JOIN {$p}chargesociales t ON t.rowid=pc.fk_charge AND t.entity=ba.entity WHERE pc.fk_bank=b.rowid AND t.fk_user=u.url_id) OR $salaryUserLink))) AS special_links"
 			. " FROM {$p}bank b JOIN {$p}bank_account ba ON ba.rowid=b.fk_account"
 			. " JOIN {$p}kreabank_statement_line l ON l.rowid=$id AND l.entity=" . $this->entity
 			. " JOIN {$p}kreabank_statement st ON st.rowid=l.fk_statement AND st.entity=l.entity"
@@ -2860,6 +3034,8 @@ class KreaBankService
 			. " AND NOT EXISTS (SELECT 1 FROM {$p}kreabank_bankmeta m WHERE m.fk_bank_line=b.rowid)"
 			. " AND NOT EXISTS (SELECT 1 FROM {$p}kreabank_statement_line mapped WHERE mapped.fk_native_bank_line=b.rowid)";
 		$sql .= KreaBankTaxReconciliation::bankOwnershipSql($p);
+		$sql .= $salary->bankOwnershipSql() . $salary->visibilitySql();
+		$sql .= $this->paymentBatchUnclaimedSql();
 		// A foreign/missing parent is never made visible through an owned native bank row.
 		foreach (array(array('paiement','paiement_facture','facture','fk_paiement','fk_facture','payment'),
 			array('paiementfourn','paiementfourn_facturefourn','facture_fourn','fk_paiementfourn','fk_facturefourn','payment_supplier')) as $tables) {
@@ -2899,6 +3075,7 @@ class KreaBankService
 					. $this->sqlText('%' . $needle . '%') . " ESCAPE '!')";
 			}
 			if ($taxRead) { $condition .= " OR EXISTS (SELECT 1 FROM {$p}paiementcharge pc JOIN {$p}chargesociales t ON t.rowid=pc.fk_charge AND t.entity=ba.entity WHERE pc.fk_bank=b.rowid AND CONCAT_WS(' ',pc.rowid,pc.num_paiement,t.rowid,t.ref,t.libelle) LIKE " . $this->sqlText('%' . $needle . '%') . " ESCAPE '!')"; }
+			if ($salaryReadable) { $condition .= " OR EXISTS (SELECT 1 FROM {$p}payment_salary ps JOIN {$p}salary s ON s.rowid=ps.fk_salary AND s.entity=ba.entity JOIN {$p}user eu ON eu.rowid=s.fk_user WHERE ps.fk_bank=b.rowid AND ps.entity=ba.entity AND CONCAT_WS(' ',ps.num_payment,s.ref,s.label,eu.firstname,eu.lastname) LIKE " . $this->sqlText('%' . $needle . '%') . " ESCAPE '!')"; }
 			$number = str_replace(',', '.', ltrim($token, '+-'));
 			if (preg_match('/^[0-9]+(?:\.[0-9]{1,8})?$/D', $number)) { $condition .= ' OR ABS(b.amount)=' . self::automaticDecimal($number); }
 			$conditions[] = '(' . $condition . ')';
@@ -2908,8 +3085,10 @@ class KreaBankService
 		$rows = array();
 		foreach ($this->transferRows($sql) as $row) {
 			$entry = (array) $row;
+			$entry['salary_facts'] = $salary->correctionFacts((int) $row->rowid, (string) $row->amount);
 			$native = new AccountLine($this->db);
 			$entry['can_move'] = !(int) $row->rappro && !(int) $row->fk_bordereau && !(int) $row->special_links
+				&& $entry['salary_facts']['can_move']
 				&& ((int) $row->tax_payment_count === 0 || ((int) $row->tax_payment_count === 1 && (int) $row->tax_coherent && isModEnabled('tax') && $this->user->hasRight('tax', 'charges', 'lire') && $this->user->hasRight('tax', 'charges', 'creer')))
 				&& $native->fetch((int) $row->rowid) > 0 && (int) $native->getVentilExportCompta() === 0;
 			$entry['source_id'] = $id;
@@ -2933,6 +3112,7 @@ class KreaBankService
 			if (count($accounts) !== 2) { throw new Exception('Bank account correction requires two current-company accounts'); }
 			$this->lockReconciliationRow('kreabank_statement_line', (int) $stagingId);
 			$this->lockReconciliationRow('bank', (int) $bankLineId);
+			$this->assertPaymentBatchMovementUnclaimed((int) $bankLineId);
 			$this->transferRows("SELECT rowid FROM {$p}bank_url WHERE fk_bank=" . (int) $bankLineId . ' FOR UPDATE');
 			$this->transferRows("SELECT rowid FROM {$p}accounting_bookkeeping WHERE doc_type='bank' AND fk_doc=" . (int) $bankLineId . ' FOR UPDATE');
 			foreach (array(array('paiement','paiement_facture','facture','fk_paiement','fk_facture'),
@@ -2943,6 +3123,9 @@ class KreaBankService
 					. " LEFT JOIN {$p}{$invoice} f ON f.rowid=a.{$invoiceKey} WHERE pay.fk_bank=" . (int) $bankLineId . ' FOR UPDATE');
 			}
 			$this->transferRows("SELECT pc.rowid,t.rowid AS tax_id FROM {$p}paiementcharge pc LEFT JOIN {$p}chargesociales t ON t.rowid=pc.fk_charge WHERE pc.fk_bank=" . (int) $bankLineId . ' FOR UPDATE');
+			$bankFacts = $this->transferRows("SELECT CAST(amount AS DECIMAL(24,8)) AS amount FROM {$p}bank WHERE rowid=" . (int) $bankLineId . ' FOR UPDATE');
+			if (count($bankFacts) !== 1) { throw new Exception('The native movement is unavailable'); }
+			$this->salaryPaymentReview()->correctionFacts((int) $bankLineId, (string) $bankFacts[0]->amount, true);
 			$fresh = $this->searchOtherAccountMovements($stagingId, '', (int) $bankLineId);
 			if (count($fresh) !== 1 || !$fresh[0]['can_move'] || (int) $fresh[0]['fk_account'] !== (int) $oldAccountId
 				|| (int) $fresh[0]['target_account_id'] !== (int) $targetAccountId || !hash_equals($fresh[0]['snapshot'], (string) $expectedSnapshot)) {
@@ -2956,6 +3139,18 @@ class KreaBankService
 			if (!$this->db->commit()) { throw new Exception('Cannot commit bank account correction'); }
 			return true;
 		} catch (Throwable $e) { $this->db->rollback(); throw $e; }
+	}
+
+	private function salaryPaymentReview()
+	{
+		if (!$this->salaryPaymentReviewer) { $this->salaryPaymentReviewer = new KreaBankSalaryPaymentReview($this->db, $this->user, $this->entity); }
+		return $this->salaryPaymentReviewer;
+	}
+
+	private function customerTransferReview()
+	{
+		if (!$this->customerTransferReviewer) { $this->customerTransferReviewer=new KreaBankCustomerTransfer($this->db,$this->user,$this->entity); }
+		return $this->customerTransferReviewer;
 	}
 
 	/** Shared company boundary; read-only account reviews require both native and module read rights. */
@@ -2975,99 +3170,27 @@ class KreaBankService
 		}
 	}
 
-	/** Read-only TPA classification. An existing or conflicting financial record always needs matching/review. */
-	public function getAutomaticTpaSuggestion($lineId, $accountIds, $lock = false)
+	/** Provider identities and their current owned mappings must remain exact, including under execution locks. */
+	private function automaticFeedEvidenceValid($lineId, $lock = false)
 	{
-		global $conf;
-		$this->assertAutomaticActor();
-		if ($this->getPaymentAccountReview($lineId, $accountIds)) { return null; }
-		$p = $this->db->prefix();
-		$settings = array();
-		foreach ($this->transferRows("SELECT name,value FROM {$p}const WHERE entity=" . $this->entity
-			. " AND name IN ('KREABANK_AUTO_NATIVE_TPA_ENABLED','KREABANK_AUTO_NATIVE_ACCOUNTS','KREABANK_AUTO_NATIVE_TPA_PAYMENT_MODE')" . ($lock ? ' FOR UPDATE' : '')) as $setting) {
-			$settings[$setting->name] = $setting->value;
-		}
-		if (($settings['KREABANK_AUTO_NATIVE_TPA_ENABLED'] ?? '') !== '1') { return null; }
-		$paymentMode = (string) ($settings['KREABANK_AUTO_NATIVE_TPA_PAYMENT_MODE'] ?? '');
-		if (!array_key_exists($paymentMode, KreaBankNativeBankAdapter::activePaymentModes($this->db, $lock))) { return null; }
-		$selected = array_intersect(array_map('intval', (array) $accountIds), array_map('intval', explode(',', $settings['KREABANK_AUTO_NATIVE_ACCOUNTS'] ?? '')));
-		$rows = $this->transferStatementRows(' AND l.rowid=' . (int) $lineId, $lock);
-		if (count($rows) !== 1) { return null; }
-		$raw = $rows[0];
-		if (!in_array((int) $raw->bank_account_id, $selected, true) || self::automaticDecimal($raw->amount)[0] === '-'
-			|| (string) $raw->currency !== (string) $conf->currency) { return null; }
-		if (!empty($raw->value_date) && (!preg_match('/^([0-9]{4})-([0-9]{2})-([0-9]{2})$/D', $raw->value_date, $parts)
-			|| !checkdate((int) $parts[2], (int) $parts[3], (int) $parts[1]))) { return null; }
-		$identity = KreaBankMatcher::tpaSettlementIdentity($raw->description);
-		if ($identity === '' || (new KreaBankAccountPairs($this->db, $this->entity))->mainAccount((int) $raw->bank_account_id)) { return null; }
-		// Terminal counters repeat across settlement streams/dates; preserve their printed identity and booking day.
-		$tolerance = max(0, min(31, (int) getDolGlobalInt('KREABANK_AUTOMATCH_DATE_TOLERANCE', 3)));
-		$range = $this->resolveOpenDocumentsDateRange($raw->operation_date, $tolerance);
-		$account = (int) $raw->bank_account_id;
-		$others = $this->transferRows("SELECT l.rowid,l.description FROM {$p}kreabank_statement_line l"
-			. " JOIN {$p}kreabank_statement s ON s.rowid=l.fk_statement AND s.entity=l.entity"
-			. ' WHERE l.entity=' . $this->entity . ' AND s.bank_account_id=' . $account . ' AND l.rowid<>' . (int) $lineId
-			. " AND l.description LIKE '%TPA%' AND l.operation_date=" . $this->sqlDate($raw->operation_date) . ' ORDER BY l.rowid' . $this->db->plimit(1001) . ($lock ? ' FOR UPDATE' : ''));
-		if (count($others) >= 1001) { return null; }
-		foreach ($others as $other) {
-			if (KreaBankMatcher::tpaSettlementIdentity($other->description) === $identity) { return null; }
-		}
-		$near = $range;
-		// Include reconciled and imported native rows: neither authorizes a duplicate receipt.
-		$native = $this->transferRows("SELECT b.rowid,b.amount,b.dateo,b.label,b.num_chq,m.description FROM {$p}bank b"
-			. " JOIN {$p}bank_account ba ON ba.rowid=b.fk_account"
-			. " LEFT JOIN {$p}kreabank_bankmeta m ON m.fk_bank_line=b.rowid AND m.entity=ba.entity"
-			. ' WHERE ba.entity=' . $this->entity . ' AND b.fk_account=' . $account
-			. ' AND b.dateo>=' . $this->sqlDate($range['start']) . ' AND b.dateo<' . $this->sqlDate(gmdate('Y-m-d', strtotime($range['end'] . ' UTC') + 86400))
-			. ' ORDER BY b.rowid' . $this->db->plimit(1001) . ($lock ? ' FOR UPDATE' : ''));
-		if (count($native) >= 1001) { return null; }
-		foreach ($native as $candidate) {
-			if (self::automaticDecimal($candidate->amount) === self::automaticDecimal($raw->amount)
-				&& substr($candidate->dateo, 0, 10) >= $near['start'] && substr($candidate->dateo, 0, 10) <= $near['end']) { return null; }
-			foreach (array($candidate->label, $candidate->num_chq, $candidate->description) as $text) {
-				$text = preg_replace('/^.*?\b(?=FECHO TPA )/iu', '', (string) $text);
-				if (KreaBankMatcher::tpaSettlementIdentity($text) === $identity) { return null; }
-			}
-		}
-		// An unbanked customer payment may already represent the receipt; leave its allocation for review.
-		$payments = $this->transferRows("SELECT rowid FROM {$p}paiement WHERE entity=" . $this->entity
-			. ' AND (fk_bank IS NULL OR fk_bank=0) AND amount=' . self::automaticDecimal($raw->amount)
-			. ' AND datep>=' . $this->sqlDate($near['start']) . ' AND datep<' . $this->sqlDate(gmdate('Y-m-d', strtotime($near['end'] . ' UTC') + 86400))
-			. $this->db->plimit(1) . ($lock ? ' FOR UPDATE' : ''));
-		if ($payments) { return null; }
-		return array('line' => $this->native->getStatementLineById((int) $lineId), 'identity' => $identity, 'payment_mode' => $paymentMode);
-	}
-
-	/** Materialize one proven TPA credit through the native adapter; all evidence and audit commit together. */
-	public function reconcileAutomaticTpaReceipt($lineId, $accountIds)
-	{
-		$this->assertAutomaticActor();
-		if (!$this->db->begin()) { throw new Exception('Cannot start card-terminal receipt reconciliation'); }
-		try {
-			// Same account-lock order as paired transfers; range locks also serialize native/staging claims.
-			$this->transferRows('SELECT rowid FROM ' . $this->db->prefix() . 'bank_account WHERE entity=' . $this->entity . ' ORDER BY rowid FOR UPDATE');
-			$mode = $this->transferRows('SELECT value FROM ' . $this->db->prefix() . 'const WHERE entity=' . $this->entity
-				. " AND name='KREABANK_AUTO_NATIVE_MODE' FOR UPDATE");
-			if (!$mode || $mode[0]->value !== 'enabled') { $this->db->rollback(); return false; }
-			$match = $this->getAutomaticTpaSuggestion($lineId, $accountIds, true);
-			if (!$match) { $this->db->rollback(); return false; }
-			$line = $match['line'];
-			(new KreaBankReconciliationScope($this->db, $this->entity))->assertLine($line);
-			$nativeId = $this->native->ensureNativeLineForStatementLine((int) $lineId, false, true, $match['payment_mode']);
-			$persisted = $this->transferRows('SELECT amount,fk_type FROM ' . $this->db->prefix() . 'bank WHERE rowid=' . $nativeId . ' FOR UPDATE');
-			if (count($persisted) !== 1 || (string) $persisted[0]->fk_type !== $match['payment_mode'] || self::automaticDecimal($persisted[0]->amount) !== self::automaticDecimal($line['amount'])) {
-				throw new Exception('Native card receipt amount differs from source evidence');
-			}
-			$this->finalizeNativeReconciliation($line, $nativeId, $line['amount'], 'staged', array(
-				'strategy' => 'auto_tpa', 'is_auto' => 1, 'native' => 1, 'native_bank_line_id' => $nativeId,
-				'terminal_settlement' => $match['identity'], 'operation_code' => $match['payment_mode'],
-			));
-			if (!$this->db->commit()) { throw new Exception('Card-terminal receipt commit was not confirmed; inspect before retrying'); }
-			return true;
-		} catch (Throwable $e) {
-			$this->db->rollback();
-			throw $e;
-		}
+		$p = $this->db->prefix(); $id = (int) $lineId;
+		$sources = $this->transferRows("SELECT l.line_uid,l.amount,l.operation_date,l.currency,s.bank_account_id,s.currency statement_currency,s.source_type"
+			. " FROM {$p}kreabank_statement_line l JOIN {$p}kreabank_statement s ON s.rowid=l.fk_statement AND s.entity=l.entity"
+			. ' WHERE l.entity=' . $this->entity . " AND l.rowid=$id" . ($lock ? ' FOR UPDATE' : ''));
+		if (count($sources) !== 1) { return false; }
+		$source = $sources[0];
+		if ($source->source_type !== 'fintable') { return true; }
+		if (!$this->tableExists($p . 'kreabank_feed_transaction') || !$this->tableExists($p . 'kreabank_feed_account')) { return false; }
+		$facts = $this->transferRows("SELECT ft.source_uid,ft.financial_hash,ft.status,ft.conflict_payload,fa.fk_bank_account,fa.currency,fa.status account_status"
+			. " FROM {$p}kreabank_feed_transaction ft LEFT JOIN {$p}kreabank_feed_account fa ON fa.rowid=ft.fk_feed_account AND fa.entity=ft.entity"
+			. ' WHERE ft.entity=' . $this->entity . " AND ft.fk_statement_line=$id ORDER BY ft.rowid" . ($lock ? ' FOR UPDATE' : ''));
+		require_once __DIR__ . '/KreaBankFintableMapper.class.php';
+		$hash = hash('sha256', KreaBankFintableMapper::decimal($source->amount) . '|' . $source->operation_date . '|' . $source->currency);
+		return count($facts) === 1 && $facts[0]->status === 'imported' && $facts[0]->conflict_payload === null
+			&& (int) $facts[0]->fk_bank_account === (int) $source->bank_account_id
+			&& $facts[0]->currency === $source->currency && $source->statement_currency === $source->currency
+			&& !in_array($facts[0]->account_status, array('mapping_review','unavailable'), true)
+			&& $facts[0]->source_uid === $source->line_uid && hash_equals($facts[0]->financial_hash, $hash);
 	}
 
 	/** Compare persisted monetary values at the database's eight-decimal precision. */
@@ -3128,8 +3251,8 @@ class KreaBankService
 	public function getSafeSuggestion($suggestions, $safeScore)
 	{
 		$safe = $this->matcher->getSafeSuggestion((array) $suggestions, (int) $safeScore);
-		// Creating or attaching tax payments always requires explicit review.
-		return $safe && in_array($safe['doc_type'], array('tax', 'payment_tax'), true) ? null : $safe;
+		// Tax payments and customer refunds require explicit review.
+		return $safe && in_array($safe['doc_type'], array('tax', 'payment_tax', 'customer_credit_note'), true) ? null : $safe;
 	}
 
 	/**
@@ -3218,30 +3341,35 @@ class KreaBankService
 	 * @param string $note
 	 * @return int
 	 */
-	public function createQuickEntryAndReconcile($lineId, $entryType, $label, $amount, $fkSoc = 0, $note = '')
+	public function createQuickEntryAndReconcile($lineId, $entryType, $label, $amount, $fkSoc = 0, $note = '', $ruleReview = null, $confirmedMovementIds = array())
 	{
+		if (!in_array($entryType, array('expense', 'bank_fee', 'payment'), true)) { throw new InvalidArgumentException('Unsupported bank entry type'); }
 		$this->ensureQuickEntryTable();
 
-		$line = $this->getLineById($lineId);
+		$line = $ruleReview ? $this->getBulkReviewLine($lineId, 'staged') : $this->getLineById($lineId);
 		if (!$line) {
 			throw new Exception('Unknown statement line');
 		}
+		// Rule entries have no confirmation step: an existing movement always fails closed there.
+		$this->assertNoExistingMovementForCreation($line, $ruleReview ? array() : $confirmedMovementIds);
+		(new KreaBankReconciliationScope($this->db, $this->entity))->assertLine($line);
 		(new KreaBankAccountPairs($this->db, $this->entity))->assertDocument('quick_entry', 0, (int) $line['bank_account_id']);
 		if ((int) (!empty($line['status']) ? $line['status'] : 0) === 2) {
 			throw new Exception('Bank line already reconciled');
 		}
 
-		$amount = abs((float) price2num((string) $amount, 'MU'));
-		if ($amount <= 0.00001) {
-			throw new Exception('Quick entry amount must be positive');
-		}
-
-		$outstanding = max(0.0, abs((float) $line['amount']) - abs((float) $line['allocated_amount']));
-		if ($amount > $outstanding) {
-			$amount = $outstanding;
-		}
-		if (abs($amount - $outstanding) > 0.01) {
-			throw new Exception('Tax quick flow requires full allocation of the statement line amount');
+		if ($ruleReview) {
+			$amount = KreaBankDecimal::abs($amount);
+			$evidence = $this->bankRuleLineEvidence($line);
+			if ($amount === '0' || KreaBankDecimal::compare($amount, KreaBankDecimal::abs($evidence['amount'])) !== 0
+				|| KreaBankDecimal::compare((string) $line['allocated_amount'], '0') !== 0) { throw new RuntimeException('Rule entry requires the exact unallocated statement amount'); }
+		} else {
+			$amount = abs((float) price2num((string) $amount, 'MU'));
+			if ($amount <= 0.00001) { throw new Exception('Quick entry amount must be positive'); }
+			$outstanding = max(0.0, abs((float) $line['amount']) - abs((float) $line['allocated_amount']));
+			if ($amount > $outstanding) { $amount = $outstanding; }
+			if (abs($amount - $outstanding) > 0.01) { throw new Exception('Tax quick flow requires full allocation of the statement line amount'); }
+			$amount = $outstanding; // Within rounding tolerance: record exactly what is reconciled.
 		}
 
 		$now = dol_now();
@@ -3273,6 +3401,10 @@ class KreaBankService
 		$quickRef = 'QE' . str_pad((string) $quickEntryId, 8, '0', STR_PAD_LEFT);
 
 		try {
+			if ($ruleReview) {
+				$ruleReview['suggestion']['doc_id'] = $quickEntryId;
+				$ruleReview['suggestion']['doc_ref'] = $quickRef;
+			}
 			$this->reconcileLine(
 				(int) $lineId,
 				array(array(
@@ -3283,10 +3415,10 @@ class KreaBankService
 					'match_score' => 0,
 					'match_reasons' => array('manual_quick_entry'),
 				)),
-				'quick_entry',
+				$ruleReview ? 'bulk_manual' : 'quick_entry',
 				0,
 				$note,
-				0
+				0, null, $ruleReview
 			);
 		} catch (Exception $e) {
 			$reconcileError = trim((string) preg_replace('/\s+/', ' ', (string) $e->getMessage()));
@@ -3329,6 +3461,113 @@ class KreaBankService
 		);
 
 		return $quickEntryId;
+	}
+
+	/**
+	 * Possible existing native movements for a statement line that would get a new one.
+	 *
+	 * Same owned account, exact signed persisted amount and booking date within the
+	 * matching tolerance. Movements that already represent another imported line are
+	 * distinct bank evidence, not duplicates. Bounded to 101 rows.
+	 *
+	 * @param array<string,mixed> $line
+	 * @return int[]
+	 */
+	public function findExistingMovementsForCreation($line)
+	{
+		if (empty($line['fk_statement']) || !empty($line['native_bank_line_id'])) {
+			return array(); // No new native movement is created for this line.
+		}
+		$p = $this->db->prefix();
+		$tolerance = max(0, min(31, (int) getDolGlobalInt('KREABANK_AUTOMATCH_DATE_TOLERANCE', 3)));
+		$range = $this->resolveOpenDocumentsDateRange((string) $line['operation_date'], $tolerance);
+		if (empty($range['enabled'])) {
+			return array();
+		}
+		$rows = $this->transferRows("SELECT b.rowid FROM {$p}bank b JOIN {$p}bank_account ba ON ba.rowid=b.fk_account"
+			. " LEFT JOIN {$p}kreabank_bankmeta m ON m.entity=" . $this->entity . ' AND m.fk_bank_line=b.rowid'
+			. ' WHERE ba.entity=' . $this->entity . ' AND b.fk_account=' . (int) $line['bank_account_id']
+			. ' AND CAST(b.amount AS DECIMAL(24,8))=' . self::automaticDecimal((string) $line['amount'])
+			. ' AND b.dateo>=' . $this->sqlDate($range['start'])
+			. ' AND b.dateo<' . $this->sqlDate(gmdate('Y-m-d', strtotime($range['end'] . ' UTC') + 86400))
+			. " AND (m.source_type IS NULL OR m.source_type='')"
+			. " AND NOT EXISTS (SELECT 1 FROM {$p}kreabank_statement_line o WHERE o.entity=" . $this->entity
+			. ' AND o.fk_native_bank_line=b.rowid AND o.rowid<>' . (int) $line['rowid'] . ')'
+			. ' ORDER BY b.rowid' . $this->db->plimit(101));
+		return array_map(static function ($row) { return (int) $row->rowid; }, $rows);
+	}
+
+	/**
+	 * Refuse creating a second native movement while a possible existing one is unreviewed.
+	 *
+	 * The only override is the user's explicit confirmation of the exact current list.
+	 *
+	 * @param array<string,mixed>|int $line Statement line or its explicit staging/native ID.
+	 * @param int[] $confirmedMovementIds
+	 * @return void
+	 */
+	public function assertNoExistingMovementForCreation($line, $confirmedMovementIds = array())
+	{
+		if (!is_array($line)) {
+			$line = $this->getLineById((int) $line);
+			if (!$line) {
+				throw new Exception('Unknown statement line');
+			}
+		}
+		$existing = $this->findExistingMovementsForCreation($line);
+		if (!$existing) {
+			return;
+		}
+		if (count($existing) > 100) {
+			throw new KreaBankExistingMovementException(array_slice($existing, 0, 100), false);
+		}
+		$confirmed = array_values(array_unique(array_filter(array_map('intval', (array) $confirmedMovementIds))));
+		sort($confirmed, SORT_NUMERIC);
+		if ($confirmed !== $existing) {
+			if (($this->confirmedExistingMovements[(int) $line['rowid']] ?? null) === $existing) {
+				return; // Already confirmed and audited for this exact list.
+			}
+			throw new KreaBankExistingMovementException($existing);
+		}
+		if (!$this->logAudit('existing_movement_override', (int) $line['rowid'], null, array(
+			'bank_account_id' => (int) $line['bank_account_id'],
+			'confirmed_movement_ids' => $existing,
+		))) {
+			throw new Exception('Failed to record the existing-movement confirmation audit');
+		}
+		$this->confirmedExistingMovements[(int) $line['rowid']] = $existing;
+	}
+
+	/**
+	 * Restore a confirmation this user already made (and audited) for one line.
+	 * Execution still requires the current list to equal it exactly.
+	 *
+	 * @param int $lineId
+	 * @param int[] $movementIds
+	 * @return void
+	 */
+	public function allowConfirmedExistingMovements($lineId, $movementIds)
+	{
+		$ids = array_values(array_unique(array_filter(array_map('intval', (array) $movementIds))));
+		sort($ids, SORT_NUMERIC);
+		if ((int) $lineId > 0 && $ids) {
+			$this->confirmedExistingMovements[(int) $lineId] = $ids;
+		}
+	}
+
+	/** Last gate, inside the reconciliation transaction, before any flow materializes a movement. */
+	private function assertReviewedExistingMovementsForCreation($line)
+	{
+		$existing = $this->findExistingMovementsForCreation($line);
+		if (!$existing) {
+			return;
+		}
+		if (count($existing) > 100) {
+			throw new KreaBankExistingMovementException(array_slice($existing, 0, 100), false);
+		}
+		if (($this->confirmedExistingMovements[(int) $line['rowid']] ?? null) !== $existing) {
+			throw new KreaBankExistingMovementException($existing);
+		}
 	}
 
 	/**
@@ -3384,520 +3623,9 @@ class KreaBankService
 		return false;
 	}
 
-	/**
-	 * Create social contribution + payment from statement line and reconcile it.
-	 *
-	 * @param int $lineId
-	 * @param string $label
-	 * @param float $amount
-	 * @param string $note
-	 * @param int $socialTypeId
-	 * @return array<string,mixed>
-	 */
-	public function createQuickTaxContributionAndReconcile($lineId, $label, $amount, $note = '', $socialTypeId = 0)
-	{
-		require_once DOL_DOCUMENT_ROOT . '/compta/sociales/class/chargesociales.class.php';
-		require_once DOL_DOCUMENT_ROOT . '/compta/sociales/class/paymentsocialcontribution.class.php';
 
-		$line = $this->getLineById($lineId);
-		if (!$line) {
-			throw new Exception('Unknown statement line');
-		}
-		(new KreaBankAccountPairs($this->db, $this->entity))->assertDocument('quick_entry', 0, (int) $line['bank_account_id']);
-		if (!empty($line['fk_statement']) && $this->getPaymentAccountReview($lineId, array($line['bank_account_id']))) {
-			throw new Exception($this->langs->trans('KreaBankAccountReviewTitle'));
-		}
 
-		$lineDirection = (int) (isset($line['direction']) ? $line['direction'] : 0);
-		if ($lineDirection === 0) {
-			$lineAmount = (float) (!empty($line['amount']) ? $line['amount'] : 0.0);
-			if ($lineAmount > 0.0000001) {
-				$lineDirection = 1;
-			} elseif ($lineAmount < -0.0000001) {
-				$lineDirection = -1;
-			}
-		}
-		if ($lineDirection > 0) {
-			throw new Exception('Tax quick flow is only available for debit statement lines');
-		}
 
-		$amount = abs((float) price2num((string) $amount, 'MU'));
-		if ($amount <= 0.00001) {
-			throw new Exception('Tax amount must be positive');
-		}
-
-		$outstanding = max(0.0, abs((float) $line['amount']) - abs((float) $line['allocated_amount']));
-		if ($outstanding <= 0.00001) {
-			$outstanding = abs((float) $line['amount']);
-		}
-		if ($outstanding <= 0.00001) {
-			throw new Exception('Cannot create tax entry for zero-amount statement line');
-		}
-		if ($amount > $outstanding) {
-			$amount = $outstanding;
-		}
-
-		$label = trim((string) $label);
-		if ($label === '') {
-			$label = trim((string) (!empty($line['description']) ? $line['description'] : ''));
-		}
-		if ($label === '') {
-			$label = trim((string) (!empty($line['payment_reference']) ? $line['payment_reference'] : ''));
-		}
-		if ($label === '') {
-			$label = trim((string) (!empty($line['counterparty_name']) ? $line['counterparty_name'] : ''));
-		}
-		if ($label === '') {
-			$label = 'Social contribution from bank line #' . ((int) $line['rowid']);
-		}
-		$label = dol_trunc((string) preg_replace('/\s+/', ' ', $label), 190, 'right', 'UTF-8', 1);
-
-		$socialTypeId = $this->resolveSocialContributionTypeId((int) $socialTypeId);
-		$nativeLineId = $this->resolveNativeLineIdFromStatementLine($line, true);
-		$nativeLine = $this->buildNativeLineContext($line, $nativeLineId);
-		$paymentDate = $this->resolveLineDateTimestamp($nativeLine);
-		$paymentModeId = $this->resolvePaymentModeId();
-		$bankAccountId = (int) (!empty($nativeLine['bank_account_id']) ? $nativeLine['bank_account_id'] : 0);
-		if ($bankAccountId <= 0) {
-			throw new Exception('Bank account not found for selected statement line');
-		}
-
-		$social = new ChargeSociales($this->db);
-		$payment = new PaymentSocialContribution($this->db);
-		$socialId = 0;
-		$paymentId = 0;
-		$bankUrlLinkIds = array();
-		$conciliated = false;
-
-		if (!$this->db->begin()) {
-			throw new Exception('Failed to start database transaction');
-		}
-
-		try {
-			$social->type = (int) $socialTypeId;
-			$social->label = (string) $label;
-			$social->date_ech = $paymentDate;
-			$social->period = $paymentDate;
-			$social->periode = $paymentDate;
-			$social->amount = (float) $amount;
-			$social->mode_reglement_id = (int) $paymentModeId;
-			$social->fk_account = (int) $bankAccountId;
-			$social->paye = ChargeSociales::STATUS_UNPAID;
-
-			$socialId = (int) $social->create($this->user);
-			if ($socialId <= 0) {
-				throw new Exception($this->extractObjectErrorMessage($social, 'Failed to create social contribution'));
-			}
-			if ($social->fetch((int) $socialId) <= 0) {
-				throw new Exception('Failed to reload social contribution #' . ((int) $socialId));
-			}
-
-			$payment->chid = (int) $socialId;
-			$payment->datepaye = $paymentDate;
-			$payment->amounts = array((int) $socialId => (float) $amount);
-			$payment->paiementtype = (int) $paymentModeId;
-			$payment->num_payment = $this->resolveLinePaymentRef($nativeLine);
-			$payment->note = (string) $note;
-			$payment->note_private = (string) $note;
-
-			$paymentId = (int) $payment->create($this->user, 1);
-			if ($paymentId <= 0) {
-				throw new Exception($this->extractObjectErrorMessage($payment, 'Failed to create social contribution payment'));
-			}
-
-			if ((int) $payment->update_fk_bank((int) $nativeLineId) <= 0) {
-				throw new Exception($this->extractObjectErrorMessage($payment, 'Failed to attach social contribution payment to bank line'));
-			}
-			if ($payment->fetch((int) $paymentId) <= 0) {
-				throw new Exception('Failed to reload social contribution payment #' . ((int) $paymentId));
-			}
-
-			$paymentRef = trim((string) (!empty($payment->num_payment) ? $payment->num_payment : ''));
-			if ($paymentRef === '') {
-				$paymentRef = '(paiement)';
-			}
-			$linkResult = (int) $this->native->addLineLink(
-				(int) $nativeLineId,
-				(int) $paymentId,
-				DOL_URL_ROOT . '/compta/payment_sc/card.php?id=',
-				(string) $paymentRef,
-				'payment_sc'
-			);
-			if ($linkResult <= 0) {
-				throw new Exception('Failed to link social contribution payment to bank line');
-			}
-			$bankUrlLinkIds[] = (int) $linkResult;
-
-			$socialLinkLabel = trim((string) $social->type_label);
-			if ($socialLinkLabel === '') {
-				$socialLinkLabel = trim((string) $social->label);
-			}
-			if ($socialLinkLabel === '') {
-				$socialLinkLabel = 'SC#' . ((int) $socialId);
-			}
-			$linkResult = (int) $this->native->addLineLink(
-				(int) $nativeLineId,
-				(int) $socialId,
-				DOL_URL_ROOT . '/compta/charges.php?id=',
-				(string) $socialLinkLabel,
-				'sc'
-			);
-			if ($linkResult <= 0) {
-				throw new Exception('Failed to link social contribution to bank line');
-			}
-			$bankUrlLinkIds[] = (int) $linkResult;
-
-			if ((int) $social->fk_user > 0) {
-				require_once DOL_DOCUMENT_ROOT . '/user/class/user.class.php';
-				$employee = new User($this->db);
-				$employeeLabel = (string) $social->fk_user;
-				if ($employee->fetch((int) $social->fk_user) > 0) {
-					$employeeLabel = (string) $employee->getFullName($this->langs);
-				}
-				$linkResult = (int) $this->native->addLineLink(
-					(int) $nativeLineId,
-					(int) $social->fk_user,
-					DOL_URL_ROOT . '/user/card.php?id=',
-					$employeeLabel,
-					'user'
-				);
-				if ($linkResult <= 0) {
-					throw new Exception('Failed to link social contribution employee to bank line');
-				}
-				$bankUrlLinkIds[] = (int) $linkResult;
-			}
-
-			$statementLabel = !empty($line['statement_ref']) ? (string) $line['statement_ref'] : 'KREABANK-' . dol_print_date(dol_now(), '%Y%m%d');
-			$resConc = (int) $this->native->conciliateLine((int) $nativeLineId, $statementLabel, 0);
-			if ($resConc <= 0) {
-				throw new Exception('Failed to conciliate native bank line');
-			}
-			$conciliated = true;
-			if (!$this->native->markStatementLineReconciled((int) $line['rowid'], (float) $outstanding, (int) $nativeLineId)) {
-				throw new Exception('Failed to mark statement line as reconciled');
-			}
-
-			$this->db->commit();
-		} catch (Exception $e) {
-			$this->db->rollback();
-			$this->cleanupFailedQuickTaxContributionFlow(
-				(int) $line['rowid'],
-				(int) $nativeLineId,
-				(int) $socialId,
-				(int) $paymentId,
-				(array) $bankUrlLinkIds,
-				(bool) $conciliated
-			);
-			throw $e;
-		}
-
-		$this->logAudit(
-			'quick_tax_entry',
-			(int) $line['rowid'],
-			(int) $line['rowid'],
-			array(
-				'social_contribution_id' => (int) $socialId,
-				'social_contribution_ref' => (string) $social->ref,
-				'social_contribution_label' => (string) $social->label,
-				'social_type_id' => (int) $socialTypeId,
-				'social_type_label' => (string) $social->type_label,
-				'payment_id' => (int) $paymentId,
-				'payment_bank_line_id' => (int) $nativeLineId,
-				'allocated_amount' => (float) $amount,
-			)
-		);
-
-		return array(
-			'social_contribution_id' => (int) $socialId,
-			'social_contribution_ref' => (string) $social->ref,
-			'payment_id' => (int) $paymentId,
-			'payment_bank_line_id' => (int) $nativeLineId,
-			'allocated_amount' => (float) $amount,
-		);
-	}
-
-	/**
-	 * Best-effort cleanup for failed quick tax flow after partial writes.
-	 *
-	 * @param int $lineId
-	 * @param int $nativeLineId
-	 * @param int $socialId
-	 * @param int $paymentId
-	 * @param array<int,int> $bankUrlLinkIds
-	 * @param bool $conciliated
-	 * @return void
-	 */
-	protected function cleanupFailedQuickTaxContributionFlow($lineId, $nativeLineId, $socialId, $paymentId, $bankUrlLinkIds = array(), $conciliated = false)
-	{
-		$cleanupErrors = array();
-		$lineId = (int) $lineId;
-		$nativeLineId = (int) $nativeLineId;
-		$socialId = (int) $socialId;
-		$paymentId = (int) $paymentId;
-
-		if ($conciliated && $nativeLineId > 0) {
-			$resUnconciliate = (int) $this->native->unconciliateLine($nativeLineId);
-			if ($resUnconciliate <= 0) {
-				$cleanupErrors[] = 'failed_unconciliate_native_line_' . $nativeLineId;
-			}
-			if ($lineId > 0 && !$this->native->markStatementLinePending($lineId)) {
-				$cleanupErrors[] = 'failed_mark_pending_line_' . $lineId;
-			}
-		}
-
-		foreach (array_reverse((array) $bankUrlLinkIds) as $bankUrlLinkId) {
-			$bankUrlLinkId = (int) $bankUrlLinkId;
-			if ($bankUrlLinkId <= 0) {
-				continue;
-			}
-			$sqlLink = 'DELETE FROM ' . $this->db->prefix() . 'bank_url';
-			$sqlLink .= ' WHERE rowid = ' . $bankUrlLinkId;
-			if ($nativeLineId > 0) {
-				$sqlLink .= ' AND fk_bank = ' . $nativeLineId;
-			}
-			if (!$this->db->query($sqlLink)) {
-				$cleanupErrors[] = 'failed_delete_bank_url_' . $bankUrlLinkId;
-			}
-		}
-
-		if ($nativeLineId > 0 && $paymentId > 0) {
-			$sqlPaymentLinks = 'DELETE FROM ' . $this->db->prefix() . 'bank_url';
-			$sqlPaymentLinks .= ' WHERE fk_bank = ' . $nativeLineId;
-			$sqlPaymentLinks .= ' AND url_id = ' . $paymentId;
-			$sqlPaymentLinks .= " AND type = 'payment_sc'";
-			if (!$this->db->query($sqlPaymentLinks)) {
-				$cleanupErrors[] = 'failed_delete_payment_links_' . $paymentId;
-			}
-		}
-
-		if ($nativeLineId > 0 && $socialId > 0) {
-			$sqlSocialLinks = 'DELETE FROM ' . $this->db->prefix() . 'bank_url';
-			$sqlSocialLinks .= ' WHERE fk_bank = ' . $nativeLineId;
-			$sqlSocialLinks .= ' AND url_id = ' . $socialId;
-			$sqlSocialLinks .= " AND type = 'sc'";
-			if (!$this->db->query($sqlSocialLinks)) {
-				$cleanupErrors[] = 'failed_delete_social_links_' . $socialId;
-			}
-		}
-
-		if ($paymentId > 0) {
-			$sqlPayment = 'DELETE FROM ' . $this->db->prefix() . 'paiementcharge';
-			$sqlPayment .= ' WHERE rowid = ' . $paymentId;
-			if (!$this->db->query($sqlPayment)) {
-				$cleanupErrors[] = 'failed_delete_payment_' . $paymentId;
-			}
-		}
-
-		if ($socialId > 0) {
-			$sqlPaymentByCharge = 'DELETE FROM ' . $this->db->prefix() . 'paiementcharge';
-			$sqlPaymentByCharge .= ' WHERE fk_charge = ' . $socialId;
-			if (!$this->db->query($sqlPaymentByCharge)) {
-				$cleanupErrors[] = 'failed_delete_payment_by_charge_' . $socialId;
-			}
-
-			$sqlSocial = 'DELETE FROM ' . $this->db->prefix() . 'chargesociales';
-			$sqlSocial .= ' WHERE rowid = ' . $socialId;
-			$sqlSocial .= ' AND entity = ' . ((int) $this->entity);
-			if (!$this->db->query($sqlSocial)) {
-				$cleanupErrors[] = 'failed_delete_social_' . $socialId;
-			}
-		}
-
-		if (!empty($cleanupErrors) && function_exists('dol_syslog')) {
-			dol_syslog('KreaBank quick tax cleanup issues: ' . implode(', ', $cleanupErrors), LOG_WARNING);
-		}
-	}
-
-	/**
-	 * Best-effort cleanup for failed quick supplier-invoice flow.
-	 *
-	 * @param int $invoiceId
-	 * @param string $failureMessage
-	 * @return void
-	 */
-	protected function cleanupFailedQuickSupplierInvoiceFlow($invoiceId, $failureMessage = '')
-	{
-		$invoiceId = (int) $invoiceId;
-		if ($invoiceId <= 0) {
-			return;
-		}
-
-		$cleanupErrors = array();
-		$failureMessage = trim((string) preg_replace('/\s+/', ' ', (string) $failureMessage));
-		if ($failureMessage !== '') {
-			$failureMessage = dol_trunc($failureMessage, 120, 'right', 'UTF-8', 1);
-		}
-
-		try {
-			require_once DOL_DOCUMENT_ROOT . '/fourn/class/fournisseur.facture.class.php';
-
-			$invoice = new FactureFournisseur($this->db);
-			if ($invoice->fetch($invoiceId) <= 0) {
-				$cleanupErrors[] = 'failed_fetch_supplier_invoice_' . $invoiceId;
-			} elseif ((int) $invoice->entity !== (int) $this->entity) {
-				$cleanupErrors[] = 'supplier_invoice_entity_mismatch_' . $invoiceId;
-			} else {
-				$invoiceStatus = (int) $invoice->status;
-				if ($invoiceStatus === FactureFournisseur::STATUS_DRAFT) {
-					$deleteResult = (int) $invoice->delete($this->user);
-					if ($deleteResult <= 0) {
-						$cleanupErrors[] = 'failed_delete_supplier_invoice_' . $invoiceId;
-					}
-				} elseif ($invoiceStatus === FactureFournisseur::STATUS_VALIDATED) {
-					$closeNote = 'KreaBank auto-cancel after reconciliation failure';
-					if ($failureMessage !== '') {
-						$closeNote .= ': ' . $failureMessage;
-					}
-					$cancelResult = (int) $invoice->setCanceled($this->user, FactureFournisseur::CLOSECODE_ABANDONED, $closeNote);
-					if ($cancelResult <= 0) {
-						$cleanupErrors[] = 'failed_cancel_supplier_invoice_' . $invoiceId;
-					}
-				} elseif ($invoiceStatus !== FactureFournisseur::STATUS_ABANDONED) {
-					$cleanupErrors[] = 'unsupported_supplier_invoice_status_' . $invoiceId . '_' . $invoiceStatus;
-				}
-			}
-		} catch (Throwable $cleanupError) {
-			$cleanupErrors[] = 'supplier_invoice_cleanup_exception_' . $invoiceId;
-		}
-
-		if (!empty($cleanupErrors) && function_exists('dol_syslog')) {
-			dol_syslog('KreaBank quick supplier invoice cleanup issues: ' . implode(', ', $cleanupErrors), LOG_WARNING);
-		}
-	}
-
-	/**
-	 * Create supplier invoice from statement line, create payment and reconcile.
-	 *
-	 * @param int $lineId
-	 * @param string $label
-	 * @param float $amount
-	 * @param int $supplierId
-	 * @param string $note
-	 * @param string $supplierRef
-	 * @param array<int,array<string,mixed>> $invoiceProductLines
-	 * @return array<string,mixed>
-	 */
-	public function createQuickSupplierInvoiceAndReconcile($lineId, $label, $amount, $supplierId = 0, $note = '', $supplierRef = '', $invoiceProductLines = array())
-	{
-		$line = $this->getLineById($lineId);
-		if (!$line) {
-			throw new Exception('Unknown statement line');
-		}
-		(new KreaBankAccountPairs($this->db, $this->entity))->assertDocument('quick_entry', 0, (int) $line['bank_account_id']);
-
-		$lineDirection = (int) (isset($line['direction']) ? $line['direction'] : 0);
-		if ($lineDirection === 0) {
-			$lineAmount = (float) (!empty($line['amount']) ? $line['amount'] : 0.0);
-			if ($lineAmount > 0.0000001) {
-				$lineDirection = 1;
-			} elseif ($lineAmount < -0.0000001) {
-				$lineDirection = -1;
-			}
-		}
-		if ($lineDirection > 0) {
-			throw new Exception('Supplier invoice quick flow is only available for debit statement lines');
-		}
-
-		$amount = abs((float) price2num((string) $amount, 'MU'));
-		if ($amount <= 0.00001) {
-			throw new Exception('Supplier invoice amount must be positive');
-		}
-
-		$outstanding = max(0.0, abs((float) $line['amount']) - abs((float) $line['allocated_amount']));
-		if ($outstanding <= 0.00001) {
-			$outstanding = abs((float) $line['amount']);
-		}
-		if ($outstanding <= 0.00001) {
-			throw new Exception('Cannot create supplier invoice for zero-amount statement line');
-		}
-		if ($amount > $outstanding) {
-			$amount = $outstanding;
-		}
-
-		$label = trim((string) $label);
-		if ($label === '') {
-			$label = trim((string) (!empty($line['description']) ? $line['description'] : ''));
-		}
-		if ($label === '') {
-			$label = trim((string) (!empty($line['counterparty_name']) ? $line['counterparty_name'] : ''));
-		}
-		if ($label === '') {
-			$label = trim((string) (!empty($line['payment_reference']) ? $line['payment_reference'] : ''));
-		}
-		if ($label === '') {
-			$label = 'Supplier invoice from bank line #' . ((int) $line['rowid']);
-		}
-		$label = dol_trunc((string) preg_replace('/\s+/', ' ', $label), 190, 'right', 'UTF-8', 1);
-
-		$prediction = array();
-		$supplierId = (int) $supplierId;
-		if ($supplierId <= 0) {
-			$prediction = $this->predictSupplierForLine($line);
-			if (!empty($prediction['is_confident']) && !empty($prediction['predicted_socid'])) {
-				$supplierId = (int) $prediction['predicted_socid'];
-			}
-		}
-		if ($supplierId <= 0) {
-			throw new Exception('Unable to resolve supplier from VAT/name lookup or ML prediction.');
-		}
-
-		$created = $this->createSupplierInvoiceForBankLine(
-			$line,
-			(int) $supplierId,
-			(string) $label,
-			(float) $amount,
-			(string) $note,
-			(string) $supplierRef,
-			(array) $invoiceProductLines
-		);
-
-		$confidenceScore = (!empty($prediction['is_confident']) && !empty($prediction['probability_pct'])) ? (int) $prediction['probability_pct'] : 0;
-
-		try {
-			$this->reconcileLine(
-				(int) $line['rowid'],
-				array(array(
-					'doc_type' => 'supplier_invoice',
-					'fk_doc' => (int) $created['invoice_id'],
-					'doc_ref' => (string) $created['invoice_ref'],
-					'allocated_amount' => (float) $amount,
-					'match_score' => (int) $confidenceScore,
-					'match_reasons' => !empty($prediction['is_confident']) ? array('quick_supplier_invoice', 'ml_supplier') : array('quick_supplier_invoice'),
-				)),
-				'quick_supplier_invoice',
-				0,
-				(string) $note,
-				(int) $confidenceScore
-			);
-		} catch (Exception $e) {
-			$this->cleanupFailedQuickSupplierInvoiceFlow((int) $created['invoice_id'], $e->getMessage());
-			throw $e;
-		}
-
-		$this->logAudit(
-			'quick_supplier_invoice',
-			(int) $line['rowid'],
-			(int) $line['rowid'],
-			array(
-				'supplier_invoice_id' => (int) $created['invoice_id'],
-				'supplier_invoice_ref' => (string) $created['invoice_ref'],
-				'supplier_id' => (int) $created['supplier_id'],
-				'supplier_name' => (string) $created['supplier_name'],
-				'allocated_amount' => (float) $amount,
-				'supplier_ml' => $prediction,
-				'invoice_product_lines' => (array) $invoiceProductLines,
-			)
-		);
-
-		return array(
-			'invoice_id' => (int) $created['invoice_id'],
-			'invoice_ref' => (string) $created['invoice_ref'],
-			'supplier_id' => (int) $created['supplier_id'],
-			'supplier_name' => (string) $created['supplier_name'],
-			'allocated_amount' => (float) $amount,
-			'supplier_prediction' => $prediction,
-		);
-	}
 
 	/**
 	 * Undo a reconciliation.
@@ -3906,60 +3634,55 @@ class KreaBankService
 	 * @param string $reason
 	 * @return bool
 	 */
-	public function undoReconciliation($reconciliationId, $reason = '')
+	public function undoReconciliation($reconciliationId, $reason = '', $review = null)
 	{
+		$this->assertAutomaticActor(true);
+		if (!empty($this->user->socid) || !$this->user->hasRight('kreabank', 'reconciliation', 'undo')
+			|| !$this->user->hasRight('banque', 'lire')
+			|| !($this->user->hasRight('banque', 'modifier') || $this->user->hasRight('banque', 'consolidate'))) {
+			throw new Exception('Permission denied');
+		}
 		$lineId = (int) $reconciliationId;
-		if ($lineId <= 0) {
-			throw new Exception('Invalid bank line id');
+		if (!is_array($review) || $lineId <= 0 || (int) ($review['rowid'] ?? 0) !== $lineId
+			|| !in_array($review['line_source'] ?? '', array('staged','native'), true)) {
+			throw new Exception('Review the reconciliation again before undoing it');
 		}
-
-		$line = $this->getLineById($lineId);
-		if (!$line) {
-			throw new Exception('Bank line not found');
-		}
-
-		$nativeLineId = $this->resolveNativeLineIdFromStatementLine($line, false);
-		if ($nativeLineId <= 0) {
-			throw new Exception('Native bank line not found');
-		}
-
-		if (!$this->db->begin()) {
-			throw new Exception('Failed to start database transaction');
-		}
+		require_once __DIR__ . '/KreaBankHistory.class.php';
+		$source = $review['line_source']; $accountId = (int) $review['bank_account_id'];
+		$nativeLineId = (int) $review['native_bank_line_id'];
+		if ($accountId <= 0 || $nativeLineId <= 0) { throw new Exception('Invalid reconciliation identity'); }
+		if (!$this->db->begin()) { throw new Exception('Failed to start database transaction'); }
 		try {
-			$res = $this->native->unconciliateLine($nativeLineId);
-			if ($res <= 0) {
-				throw new Exception('Failed to undo native bank conciliation');
+			$accounts = $this->transferRows('SELECT rowid FROM ' . $this->db->prefix() . 'bank_account WHERE entity=' . $this->entity . ' AND rowid=' . $accountId . ' FOR UPDATE');
+			if (count($accounts) !== 1) { throw new Exception('Account unavailable in the current company'); }
+			if ($source === 'staged') { $this->lockReconciliationRow('kreabank_statement_line', $lineId); }
+			$this->lockReconciliationRow('bank', $nativeLineId);
+			$this->assertPaymentBatchMovementUnclaimed($nativeLineId);
+			$claims = $this->transferRows('SELECT rowid,entity FROM ' . $this->db->prefix() . 'kreabank_statement_line WHERE fk_native_bank_line=' . $nativeLineId . ' FOR UPDATE');
+			if (($source === 'native' && $claims) || ($source === 'staged' && (count($claims) !== 1
+				|| (int) $claims[0]->rowid !== $lineId || (int) $claims[0]->entity !== $this->entity))) {
+				throw new Exception('The source mapping changed; review the reconciliation again');
 			}
-			if (!$this->native->markStatementLinePending($lineId)) {
-				throw new Exception('Failed to mark statement line as pending');
+			$line = (new KreaBankHistory($this->db, $this->entity))->find($lineId, $source, $accountId);
+			if (!$line || !empty($line['opening_reconciled']) || $line['needs_review'] || !empty($line['group_id']) || KreaBankHistory::snapshot($line) !== $review) {
+				throw new Exception('The reconciliation changed; review it again');
 			}
-
-			$this->db->commit();
-		} catch (Exception $e) {
-			$this->db->rollback();
-			throw $e;
-		}
-
-		$this->logAudit(
-			'undo',
-			$lineId,
-			$lineId,
-			array(
-				'reason' => (string) $reason,
-				'native' => 1,
-				'native_bank_line_id' => $nativeLineId,
-			)
-		);
-
+			$writeOffReversed = $this->undoWriteOffReview($line, $review);
+			if ($this->native->unconciliateLine($nativeLineId, $line['statement_ref']) <= 0) { throw new Exception('Failed to undo native bank conciliation'); }
+			if (!$this->native->markStatementLinePending($lineId, $source)) { throw new Exception('Failed to mark statement line as pending'); }
+			if (!$this->logAudit('undo', $lineId, $lineId, array('reason'=>(string) $reason, 'source'=>$source,
+				'native'=>1, 'native_bank_line_id'=>$nativeLineId, 'writeoff_reversed'=>$writeOffReversed,
+				'writeoff'=>$review['writeoff'] ?? null))) { throw new Exception('Failed to persist undo audit'); }
+			if (!$this->db->commit()) { throw new Exception('Cannot confirm undo commit; inspect its status before retrying'); }
+		} catch (Throwable $e) { $this->db->rollback(); throw $e; }
 		return true;
 	}
 
 	/** Shared native + staging + audit persistence; callers own the transaction and locks. */
-	protected function finalizeNativeReconciliation($line, $nativeLineId, $amount, $source = null, $audit = null)
+	protected function finalizeNativeReconciliation($line, $nativeLineId, $amount, $source = null, $audit = null, $categoryId = 0)
 	{
 		$label = !empty($line['statement_ref']) ? (string) $line['statement_ref'] : 'KREABANK-' . dol_print_date(dol_now(), '%Y%m%d');
-		if ($this->native->conciliateLine($nativeLineId, $label, 0) <= 0
+		if ($this->native->conciliateLine($nativeLineId, $label, $categoryId) <= 0
 			|| !$this->native->markStatementLineReconciled((int) $line['rowid'], $amount, $nativeLineId, $source)) {
 			throw new Exception('Failed to persist native and statement reconciliation');
 		}
@@ -4025,24 +3748,31 @@ class KreaBankService
 		return $rows;
 	}
 
+	private function automaticStatementSourceClaimed($sourceId, $lock)
+	{
+		return $this->paymentBatchMapsAvailable() && (bool)$this->transferRows('SELECT rowid FROM '.$this->db->prefix().'kreabank_payment_batch WHERE active_statement_line='.(int)$sourceId.$this->db->plimit(1).($lock?' FOR UPDATE':''));
+	}
+
 	/** Raw persisted evidence only; exclude repaired amounts, prior allocations and provider conflicts. */
 	private function transferStatementRows($where, $lock = false)
 	{
 		$p = $this->db->prefix();
-		$sql = "SELECT l.*,s.bank_account_id,ba.iban_prefix AS account_iban FROM {$p}kreabank_statement_line l"
+		$sql = "SELECT l.*,s.bank_account_id,s.source_type,s.currency AS statement_currency,ba.iban_prefix AS account_iban FROM {$p}kreabank_statement_line l"
 			. " JOIN {$p}kreabank_statement s ON s.rowid=l.fk_statement AND s.entity=l.entity"
 			. " JOIN {$p}bank_account ba ON ba.rowid=s.bank_account_id AND ba.entity=l.entity"
 			. ' WHERE l.entity=' . $this->entity . ' AND l.status=0 AND l.is_duplicate=0 AND l.allocated_amount=0 AND l.amount<>0'
 			. ' AND l.fk_native_bank_line IS NULL AND ba.clos=0 AND ba.rappro=1 AND ba.courant<>2 AND l.currency=ba.currency_code'
 			. " AND (l.direction=0 OR (l.amount>0 AND l.direction=1) OR (l.amount<0 AND l.direction=-1))";
+		$sql .= ' AND NOT (' . KreaBankOpeningBalance::historicalSql($this->db, $this->entity, 'ba.rowid', 'l.operation_date', 'l.currency') . ')';
 		$sql .= $this->tableExists($p . 'kreabank_feed_transaction')
 			? " AND (s.source_type<>'fintable' OR EXISTS (SELECT ft.rowid FROM {$p}kreabank_feed_transaction ft WHERE ft.entity=l.entity AND ft.fk_statement_line=l.rowid AND ft.status='imported' AND ft.conflict_payload IS NULL))"
 			: " AND s.source_type<>'fintable'";
 		$rows = $this->transferRows($sql . $where . ' ORDER BY l.rowid' . $this->db->plimit(501) . ($lock ? ' FOR UPDATE' : ''));
 		if (count($rows) >= 501) { return array(); }
-		return array_values(array_filter($rows, function ($row) {
+		return array_values(array_filter($rows, function ($row) use ($lock) {
 			$date = (string) $row->operation_date;
 			if (!preg_match('/^([0-9]{4})-([0-9]{2})-([0-9]{2})$/D', $date, $parts) || !checkdate((int) $parts[2], (int) $parts[3], (int) $parts[1])) { return false; }
+			if ($row->source_type === 'fintable' && !$this->automaticFeedEvidenceValid((int) $row->rowid, $lock)) { return false; }
 			$mapped = $this->native->getStatementLineById((int) $row->rowid);
 			return $mapped && self::automaticDecimal($row->amount) === self::automaticDecimal($mapped['amount']);
 		}));
@@ -4094,15 +3824,17 @@ class KreaBankService
 		return $this->transferRows("SELECT b.rowid,b.rappro FROM {$p}bank b JOIN {$p}bank_account ba ON ba.rowid=b.fk_account"
 			. ' WHERE ba.entity=' . $this->entity . ' AND b.fk_account=' . (int) $line->bank_account_id
 			. ' AND b.amount=' . self::automaticDecimal($line->amount) . ' AND b.dateo>=' . $this->sqlDate($range['start'])
-			. ' AND b.dateo<=' . $this->sqlDate($range['end']) . ' ORDER BY b.rowid' . $this->db->plimit(2) . ($lock ? ' FOR UPDATE' : ''));
+			. ' AND b.dateo<' . $this->sqlDate(gmdate('Y-m-d', strtotime($range['end'] . ' UTC') + 86400)) . ' ORDER BY b.rowid' . $this->db->plimit(2) . ($lock ? ' FOR UPDATE' : ''));
 	}
 
 	/** Atomic two-leg execution; native financial records are created only from two proven statement legs. */
 	public function reconcileAutomaticTransferPair($lineId, $accountIds)
 	{
 		$this->assertTransferActor();
-		if (!$this->db->begin()) { throw new Exception('Cannot start paired transfer reconciliation'); }
+		$companyLock = new KreaBankReconciliationLock($this->db, $this->entity);
+		$companyLock->acquire();
 		try {
+			if (!$this->db->begin()) { throw new Exception('Cannot start paired transfer reconciliation'); }
 			// Consistent company/account lock order serializes pair configuration, execution and repeated runners.
 			$this->transferRows('SELECT rowid FROM ' . $this->db->prefix() . 'bank_account WHERE entity=' . $this->entity . ' ORDER BY rowid FOR UPDATE');
 			$match = $this->getAutomaticTransferSuggestion($lineId, $accountIds, true);
@@ -4143,6 +3875,7 @@ class KreaBankService
 			if (!$this->db->commit()) { throw new Exception('Cannot commit paired transfer; inspect its status before retrying'); }
 			return true;
 		} catch (Throwable $e) { $this->db->rollback(); throw $e; }
+		finally { $companyLock->release(); }
 	}
 
 	/**
@@ -4351,7 +4084,8 @@ class KreaBankService
 	 */
 	public function getRecentReconciliations($limit = 200, $offset = 0, $bankAccountId = 0)
 	{
-		return $this->native->getRecentReconciledLines((int) $limit, (int) $offset, (int) $bankAccountId);
+		require_once __DIR__ . '/KreaBankHistory.class.php';
+		return (new KreaBankHistory($this->db, $this->entity))->recent($limit, $offset, $bankAccountId);
 	}
 
 	/**
@@ -5526,49 +5260,6 @@ class KreaBankService
 		return trim((string) preg_replace('/\s+/', ' ', $decoded));
 	}
 
-	/**
-	 * Resolve social contribution type id from dictionary for current company country.
-	 *
-	 * @param int $preferredTypeId
-	 * @return int
-	 */
-	protected function resolveSocialContributionTypeId($preferredTypeId = 0)
-	{
-		global $mysoc;
-		$countryId = (is_object($mysoc) && !empty($mysoc->country_id)) ? (int) $mysoc->country_id : 0;
-		$countryCode = (is_object($mysoc) && !empty($mysoc->country_code)) ? (string) $mysoc->country_code : '';
-
-		$preferredTypeId = (int) $preferredTypeId;
-		if ($preferredTypeId > 0) {
-			$sql = 'SELECT c.id';
-			$sql .= ' FROM ' . $this->db->prefix() . 'c_chargesociales as c';
-			$sql .= ' WHERE c.active = 1';
-			$sql .= ' AND c.id = ' . $preferredTypeId;
-			$resql = $this->db->query($sql);
-			if ($resql && $this->db->fetch_object($resql)) {
-				return $preferredTypeId;
-			}
-		}
-
-		$sql = 'SELECT c.id';
-		$sql .= ' FROM ' . $this->db->prefix() . 'c_chargesociales as c';
-		$sql .= ' LEFT JOIN ' . $this->db->prefix() . 'c_country as co ON co.rowid = c.fk_pays';
-		$sql .= ' WHERE c.active = 1';
-		if ($countryId > 0) {
-			$sql .= ' AND c.fk_pays = ' . $countryId;
-		} elseif ($countryCode !== '') {
-			$sql .= " AND co.code = '" . $this->db->escape($countryCode) . "'";
-		}
-		$sql .= ' ORDER BY c.id ASC';
-		$sql .= $this->db->plimit(1, 0);
-
-		$resql = $this->db->query($sql);
-		if ($resql && ($obj = $this->db->fetch_object($resql))) {
-			return (int) $obj->id;
-		}
-
-		throw new Exception('No active social contribution type found. Configure dictionary values in Setup -> Dictionaries -> Social contributions types.');
-	}
 
 	/**
 	 * Check if a document behaves like a payment candidate for batch matching.
@@ -6593,6 +6284,12 @@ class KreaBankService
 		return (bool) $resql;
 	}
 
+	/** Existing-document payment adapter owns the locked transaction; this records no reconciliation. */
+	public function recordPlannedPaymentAudit($stagingId, $payload)
+	{
+		return $this->logAudit('planned_payment_create', (int) $stagingId, null, $payload);
+	}
+
 	/**
 	 * Persist one audit row.
 	 *
@@ -6866,6 +6563,14 @@ class KreaBankService
 		}
 
 		$this->lockReconciliationRow('bank', $sourceLineId);
+		$this->assertPaymentBatchMovementUnclaimed($sourceLineId);
+		// The native reconciled flag can be cleared outside KreaBank; the explicit mapping is authoritative.
+		$claims = $this->transferRows('SELECT rowid FROM ' . $this->db->prefix() . 'kreabank_statement_line WHERE entity=' . $this->entity
+			. ' AND fk_native_bank_line=' . $sourceLineId
+			. (!empty($statementLine['fk_statement']) ? ' AND rowid<>' . (int) $statementLine['rowid'] : '') . $this->db->plimit(1) . ' FOR UPDATE');
+		if ($claims) {
+			throw new Exception('Source native bank line already belongs to another statement line #' . $sourceLineId);
+		}
 		$sourceLine = $this->native->getBankLineById($sourceLineId);
 		if (!$sourceLine) {
 			throw new Exception('Source native bank line not found #' . $sourceLineId);
@@ -6901,6 +6606,65 @@ class KreaBankService
 			'source_line_id' => $sourceLineId,
 			'source_ref' => $this->resolveNativeBankLineRef($sourceLine),
 		);
+	}
+
+	/** Active normalized claims remain authoritative even if native flags are manually changed. */
+	protected function paymentBatchMapsAvailable()
+	{
+		require_once __DIR__ . '/KreaBankPaymentBatchProjection.class.php';
+		return KreaBankPaymentBatchProjection::available($this->db);
+	}
+
+	/** Explicit list search reuses the ordinary eligible document providers and matcher. */
+	public function searchWorklistOpenDocuments($line, $search)
+	{
+		$this->assertAutomaticActor(true);
+		$source = !empty($line['fk_statement']) ? 'staged' : 'native';
+		$fresh = $this->getBulkReviewLine((int) ($line['rowid'] ?? 0),$source);
+		if (!$fresh || (int) $fresh['status'] !== 0 || !is_string($search) || strlen($search) > 256) { throw new DomainException('Statement search changed'); }
+		$direction = (float) $fresh['amount'] < 0 ? -1 : 1;
+		$payments = $this->getOpenPaymentDocuments($direction,101,null,0,$search);
+		$invoices = $this->getOpenInvoiceDocuments($direction,101,null,0,false,$search);
+		$documents = array_merge(array_slice($payments,0,100),array_slice($invoices,0,100));
+		return array('line'=>$fresh,'suggestions'=>$this->matcher->getSuggestions($fresh,$documents,$this->getPatterns(),max(1,(int) getDolGlobalInt('KREABANK_AUTOMATCH_DATE_TOLERANCE',3)),0),
+			'truncated'=>count($payments)>100 || count($invoices)>100);
+	}
+
+	public function getWorklistCorrectedSuggestions($line, $bankLineId)
+	{
+		$this->assertAutomaticActor(true);
+		if (empty($line['fk_statement'])) { return array(); }
+		$fresh = $this->getBulkReviewLine((int) $line['rowid'],'staged');
+		if (!$fresh || (int) $fresh['status'] !== 0) { throw new DomainException('Statement correction review changed'); }
+		$document = $this->getCorrectedAccountMovement((int) $fresh['rowid'],(int) $bankLineId);
+		return $document ? $this->matcher->getSuggestions($fresh,array($document),$this->getPatterns(),max(1,(int) getDolGlobalInt('KREABANK_AUTOMATCH_DATE_TOLERANCE',3)),0) : array();
+	}
+
+	/** Only fixed provider expressions enter SQL; user tokens are escaped literal searches. */
+	protected function worklistDocumentSearchSql($search, $textExpression, $amountExpression)
+	{
+		if ($search === '') { return ''; }
+		if (!is_string($search) || strlen($search)>256) { throw new DomainException('Invalid document search'); }
+		$sql = '';
+		foreach (preg_split('/\s+/u',trim($search),-1,PREG_SPLIT_NO_EMPTY) as $token) {
+			$needle = strtr($token,array('!'=>'!!','%'=>'!%','_'=>'!_'));
+			$clause = $textExpression . ' LIKE ' . $this->sqlText('%'.$needle.'%') . " ESCAPE '!'";
+			if (preg_match('/^[+-]?\d{1,16}(?:[.,]\d{1,8})?$/D',$token)) { $clause .= ' OR ABS(' . $amountExpression . ')=' . ltrim(str_replace(',','.',$token),'+-'); }
+			$sql .= ' AND (' . $clause . ')';
+		}
+		return $sql;
+	}
+
+	protected function paymentBatchUnclaimedSql()
+	{
+		return $this->paymentBatchMapsAvailable() ? ' AND NOT EXISTS (SELECT 1 FROM ' . $this->db->prefix() . 'kreabank_payment_batch_line kbclaim WHERE kbclaim.active_bank_line=b.rowid)' : '';
+	}
+
+	protected function assertPaymentBatchMovementUnclaimed($bankLineId)
+	{
+		if (!$this->paymentBatchMapsAvailable()) { return; }
+		$claims = $this->transferRows('SELECT rowid FROM ' . $this->db->prefix() . 'kreabank_payment_batch_line WHERE active_bank_line=' . (int) $bankLineId . ' FOR UPDATE');
+		if ($claims) { throw new DomainException('An active payment batch owns this bank movement'); }
 	}
 
 	/**
@@ -6977,269 +6741,7 @@ class KreaBankService
 		return $ref;
 	}
 
-	/**
-	 * Create and validate a supplier invoice based on statement line data.
-	 *
-	 * @param array<string,mixed> $line
-	 * @param int $supplierId
-	 * @param string $label
-	 * @param float $amount
-	 * @param string $note
-	 * @param string $supplierRef
-	 * @param array<int,array<string,mixed>> $invoiceProductLines
-	 * @return array<string,mixed>
-	 */
-	protected function createSupplierInvoiceForBankLine($line, $supplierId, $label, $amount, $note = '', $supplierRef = '', $invoiceProductLines = array())
-	{
-		require_once DOL_DOCUMENT_ROOT . '/societe/class/societe.class.php';
-		require_once DOL_DOCUMENT_ROOT . '/fourn/class/fournisseur.facture.class.php';
 
-		$supplierId = (int) $supplierId;
-		if ($supplierId <= 0) {
-			throw new Exception('Supplier id is required to create supplier invoice');
-		}
-
-		$amount = abs((float) price2num((string) $amount, 'MU'));
-		if ($amount <= 0.00001) {
-			throw new Exception('Supplier invoice amount must be positive');
-		}
-
-		$thirdparty = new Societe($this->db);
-		if ($thirdparty->fetch($supplierId) <= 0) {
-			throw new Exception('Supplier not found #' . ((int) $supplierId));
-		}
-		if ((int) $thirdparty->entity !== (int) $this->entity) {
-			throw new Exception('Supplier is outside current entity');
-		}
-		if ((int) $thirdparty->fournisseur <= 0) {
-			throw new Exception('Selected thirdparty is not configured as supplier');
-		}
-
-		$label = trim((string) preg_replace('/\s+/', ' ', (string) $label));
-		if ($label === '') {
-			$label = 'Supplier invoice from bank reconciliation';
-		}
-		$label = dol_trunc($label, 190, 'right', 'UTF-8', 1);
-		$normalizedInvoiceLines = $this->normalizeSupplierInvoiceProductLines((array) $invoiceProductLines, (float) $amount, (string) $label);
-		if (empty($normalizedInvoiceLines)) {
-			$normalizedInvoiceLines = array(
-				array(
-					'product_id' => 0,
-					'label' => $label,
-					'qty' => 1.0,
-					'amount_ttc' => (float) $amount,
-				),
-			);
-		}
-
-		$supplierRef = $this->resolveSupplierInvoiceReference($line, $supplierId, (string) $supplierRef);
-
-		$invoice = null;
-		$invoiceId = 0;
-		$createError = '';
-		$maxCreateAttempts = 3;
-		for ($attempt = 1; $attempt <= $maxCreateAttempts; $attempt++) {
-			$attemptSupplierRef = $this->resolveUniqueSupplierInvoiceReference($supplierId, $supplierRef, $attempt);
-
-			$invoice = new FactureFournisseur($this->db);
-			$invoice->socid = $supplierId;
-			$invoice->type = FactureFournisseur::TYPE_STANDARD;
-			$invoice->date = $this->resolveLineDateTimestamp($line);
-			$invoice->ref_supplier = $attemptSupplierRef;
-			$invoice->note_private = (string) $note;
-
-			$invoiceId = (int) $invoice->create($this->user);
-			if ($invoiceId > 0) {
-				$supplierRef = $attemptSupplierRef;
-				break;
-			}
-
-			$createError = $this->extractObjectErrorMessage($invoice, 'Failed to create supplier invoice');
-			if (!$this->isDuplicateReferenceCreateError($invoice) || $attempt >= $maxCreateAttempts) {
-				throw new Exception($createError);
-			}
-			usleep((int) (120000 * $attempt));
-		}
-		if ($invoiceId <= 0 || !is_object($invoice)) {
-			throw new Exception($createError !== '' ? $createError : 'Failed to create supplier invoice');
-		}
-
-		foreach ($normalizedInvoiceLines as $invoiceLine) {
-			$lineLabel = trim((string) (!empty($invoiceLine['label']) ? $invoiceLine['label'] : $label));
-			if ($lineLabel === '') {
-				$lineLabel = $label;
-			}
-			$lineLabel = dol_trunc((string) preg_replace('/\s+/', ' ', $lineLabel), 190, 'right', 'UTF-8', 1);
-			$lineQty = abs((float) price2num((string) (!empty($invoiceLine['qty']) ? $invoiceLine['qty'] : 0), 'MS'));
-			if ($lineQty <= 0.000001) {
-				$lineQty = 1.0;
-			}
-			$lineAmountTtc = abs((float) price2num((string) (!empty($invoiceLine['amount_ttc']) ? $invoiceLine['amount_ttc'] : 0), 'MU'));
-			if ($lineAmountTtc <= 0.00001) {
-				$lineAmountTtc = abs((float) price2num((string) $amount, 'MU'));
-			}
-			$lineUnitPrice = (float) price2num((string) ($lineAmountTtc / $lineQty), 'MU');
-			if ($lineUnitPrice <= 0.000001) {
-				$lineUnitPrice = (float) price2num((string) $lineAmountTtc, 'MU');
-			}
-			$lineProductId = (int) (!empty($invoiceLine['product_id']) ? $invoiceLine['product_id'] : 0);
-
-			$lineResult = (int) $invoice->addline(
-				$lineLabel,
-				$lineUnitPrice,
-				0,
-				0,
-				0,
-				$lineQty,
-				$lineProductId,
-				0,
-				0,
-				0,
-				0,
-				0,
-				'TTC'
-			);
-			if ($lineResult <= 0) {
-				$error = $this->extractObjectErrorMessage($invoice, 'Failed to add supplier invoice line');
-				try {
-					$cleanup = new FactureFournisseur($this->db);
-					if ($cleanup->fetch($invoiceId) > 0 && (int) $cleanup->status === FactureFournisseur::STATUS_DRAFT) {
-						$cleanup->delete($this->user);
-					}
-				} catch (Throwable $cleanupError) {
-					// Keep original error: cleanup is best-effort only.
-				}
-				throw new Exception($error);
-			}
-		}
-
-		if ($invoice->fetch($invoiceId) <= 0) {
-			throw new Exception('Failed to reload created supplier invoice #' . ((int) $invoiceId));
-		}
-		$validateResult = (int) $invoice->validate($this->user);
-		if ($validateResult <= 0) {
-			throw new Exception($this->extractObjectErrorMessage($invoice, 'Failed to validate supplier invoice'));
-		}
-
-		return array(
-			'invoice_id' => (int) $invoiceId,
-			'invoice_ref' => (string) $invoice->ref,
-			'supplier_id' => (int) $thirdparty->id,
-			'supplier_name' => (string) $thirdparty->name,
-		);
-	}
-
-	/**
-	 * Normalize modal-selected supplier invoice product lines.
-	 *
-	 * @param array<int,array<string,mixed>> $invoiceProductLines
-	 * @param float $targetAmount
-	 * @param string $fallbackLabel
-	 * @return array<int,array<string,mixed>>
-	 */
-	protected function normalizeSupplierInvoiceProductLines($invoiceProductLines, $targetAmount, $fallbackLabel)
-	{
-		require_once DOL_DOCUMENT_ROOT . '/product/class/product.class.php';
-
-		$normalizedLines = array();
-		if (empty($invoiceProductLines) || !is_array($invoiceProductLines)) {
-			return $normalizedLines;
-		}
-
-		$targetAmount = abs((float) price2num((string) $targetAmount, 'MU'));
-		$fallbackLabel = dol_trunc((string) preg_replace('/\s+/', ' ', trim((string) $fallbackLabel)), 190, 'right', 'UTF-8', 1);
-		$productCache = array();
-		$linesTotal = 0.0;
-
-		foreach ($invoiceProductLines as $lineIndex => $lineData) {
-			if (!is_array($lineData)) {
-				continue;
-			}
-
-			$productId = !empty($lineData['product_id']) ? (int) $lineData['product_id'] : 0;
-			$lineLabel = trim((string) (!empty($lineData['label']) ? $lineData['label'] : ''));
-			$lineQty = abs((float) price2num((string) (!empty($lineData['qty']) ? $lineData['qty'] : 0), 'MS'));
-			$lineAmount = abs((float) price2num((string) (!empty($lineData['amount']) ? $lineData['amount'] : 0), 'MU'));
-
-			if ($productId <= 0 && $lineLabel === '' && $lineQty <= 0.00001 && $lineAmount <= 0.00001) {
-				continue;
-			}
-			if ($productId <= 0) {
-				throw new Exception('Product is required on supplier invoice line #' . ((int) $lineIndex + 1));
-			}
-			if ($lineQty <= 0.000001) {
-				throw new Exception('Quantity must be greater than zero on supplier invoice line #' . ((int) $lineIndex + 1));
-			}
-			if ($lineAmount <= 0.00001) {
-				throw new Exception('Amount must be greater than zero on supplier invoice line #' . ((int) $lineIndex + 1));
-			}
-
-			if (!isset($productCache[$productId])) {
-				$product = new Product($this->db);
-				if ($product->fetch($productId) <= 0) {
-					throw new Exception('Product not found #' . ((int) $productId));
-				}
-				if ((int) $product->entity !== (int) $this->entity) {
-					throw new Exception('Product is outside current entity #' . ((int) $productId));
-				}
-				if ((int) $product->status_buy <= 0) {
-					throw new Exception('Product is not purchasable #' . ((int) $productId));
-				}
-				$productLabel = trim((string) (!empty($product->label) ? $product->label : ''));
-				if ($productLabel === '') {
-					$productLabel = trim((string) (!empty($product->description) ? $product->description : ''));
-				}
-				if ($productLabel === '') {
-					$productLabel = trim((string) (!empty($product->ref) ? $product->ref : ''));
-				}
-				if ($productLabel === '') {
-					$productLabel = 'Product #' . ((int) $productId);
-				}
-				$productCache[$productId] = dol_trunc((string) preg_replace('/\s+/', ' ', $productLabel), 190, 'right', 'UTF-8', 1);
-			}
-
-			if ($lineLabel === '') {
-				$lineLabel = (string) $productCache[$productId];
-			}
-			if ($lineLabel === '') {
-				$lineLabel = $fallbackLabel;
-			}
-			if ($lineLabel === '') {
-				$lineLabel = 'Supplier invoice line #' . ((int) $lineIndex + 1);
-			}
-			$lineLabel = dol_trunc((string) preg_replace('/\s+/', ' ', $lineLabel), 190, 'right', 'UTF-8', 1);
-
-			$normalizedLines[] = array(
-				'product_id' => $productId,
-				'label' => $lineLabel,
-				'qty' => $lineQty,
-				'amount_ttc' => $lineAmount,
-			);
-			$linesTotal += $lineAmount;
-		}
-
-		if (empty($normalizedLines) || $targetAmount <= 0.00001) {
-			return $normalizedLines;
-		}
-
-		$delta = (float) price2num((string) ($targetAmount - $linesTotal), 'MU');
-		if (abs($delta) > 0.00001 && abs($delta) <= 0.01) {
-			$lastIndex = count($normalizedLines) - 1;
-			$lastAmount = (float) $normalizedLines[$lastIndex]['amount_ttc'];
-			$adjustedAmount = (float) price2num((string) ($lastAmount + $delta), 'MU');
-			if ($adjustedAmount <= 0.00001) {
-				throw new Exception('Supplier invoice lines total must match allocated amount');
-			}
-			$normalizedLines[$lastIndex]['amount_ttc'] = $adjustedAmount;
-			$linesTotal = (float) price2num((string) ($linesTotal + $delta), 'MU');
-		}
-
-		if (abs($linesTotal - $targetAmount) > 0.01) {
-			throw new Exception('Supplier invoice lines total must match allocated amount');
-		}
-
-		return $normalizedLines;
-	}
 
 	/**
 	 * Create a native customer payment linked to an existing bank line.
@@ -7346,9 +6848,7 @@ class KreaBankService
 		if ($payment->fetch((int) $paymentId) <= 0) {
 			throw new Exception('Customer payment not found #' . ((int) $paymentId));
 		}
-		if ((int) $payment->entity !== (int) $this->entity) {
-			throw new Exception('Customer payment is outside current entity');
-		}
+		$this->assertPaymentInCurrentEntity('paiement', (int) $paymentId);
 
 		$paymentAmount = abs((float) $payment->amount);
 		if ($paymentAmount <= 0.00001) {
@@ -7483,6 +6983,24 @@ class KreaBankService
 		);
 	}
 
+	protected function assertPaymentInCurrentEntity($table, $paymentId)
+	{
+		if (!in_array($table, array('paiement', 'paiementfourn'), true)) {
+			throw new Exception('Unsupported payment table');
+		}
+		// Dolibarr 24 payment fetch() does not populate the entity property.
+		$sql = 'SELECT rowid FROM ' . $this->db->prefix() . $table;
+		$sql .= ' WHERE rowid = ' . ((int) $paymentId) . ' AND entity = ' . ((int) $this->entity);
+		$sql .= ' FOR UPDATE';
+		$resql = $this->db->query($sql);
+		if (!$resql) {
+			throw new Exception($this->db->lasterror());
+		}
+		if ($this->db->num_rows($resql) !== 1) {
+			throw new Exception('Payment not found in current entity #' . ((int) $paymentId));
+		}
+	}
+
 	/**
 	 * Lock one invoice row before validating and creating its payment.
 	 *
@@ -7560,9 +7078,7 @@ class KreaBankService
 		if ($payment->fetch((int) $paymentId) <= 0) {
 			throw new Exception('Supplier payment not found #' . ((int) $paymentId));
 		}
-		if ((int) $payment->entity !== (int) $this->entity) {
-			throw new Exception('Supplier payment is outside current entity');
-		}
+		$this->assertPaymentInCurrentEntity('paiementfourn', (int) $paymentId);
 
 		$paymentAmount = abs((float) $payment->amount);
 		if ($paymentAmount <= 0.00001) {
@@ -7744,82 +7260,7 @@ class KreaBankService
 		return dol_trunc($ref, 60, 'right', 'UTF-8', 1);
 	}
 
-	/**
-	 * Resolve deterministic supplier invoice external reference for creation.
-	 *
-	 * @param array<string,mixed> $line
-	 * @param int $supplierId
-	 * @param string $preferredRef
-	 * @return string
-	 */
-	protected function resolveSupplierInvoiceReference($line, $supplierId, $preferredRef = '')
-	{
-		$supplierId = (int) $supplierId;
-		$candidate = trim((string) $preferredRef);
-		if ($candidate === '') {
-			$candidate = $this->resolveLinePaymentRef($line);
-		}
-		if ($candidate === '') {
-			$candidate = trim((string) (!empty($line['bank_reference']) ? $line['bank_reference'] : ''));
-		}
-		if ($candidate === '') {
-			$candidate = trim((string) (!empty($line['description']) ? $line['description'] : ''));
-		}
-		if ($candidate === '') {
-			$candidate = 'BANK-LINE-' . ((int) (!empty($line['rowid']) ? $line['rowid'] : 0));
-		}
-		$candidate = trim((string) preg_replace('/\s+/', ' ', $candidate));
-		$candidate = dol_trunc($candidate, 120, 'right', 'UTF-8', 1);
-		if ($candidate === '') {
-			$candidate = 'BANK-LINE-' . ((int) (!empty($line['rowid']) ? $line['rowid'] : 0));
-		}
 
-		return $this->resolveUniqueSupplierInvoiceReference($supplierId, $candidate);
-	}
-
-	/**
-	 * Resolve unique supplier invoice external reference inside current entity.
-	 *
-	 * @param int $supplierId
-	 * @param string $candidateRef
-	 * @param int $attempt
-	 * @return string
-	 */
-	protected function resolveUniqueSupplierInvoiceReference($supplierId, $candidateRef, $attempt = 1)
-	{
-		$supplierId = (int) $supplierId;
-		$attempt = max(1, (int) $attempt);
-		$baseRef = trim((string) preg_replace('/\s+/', ' ', (string) $candidateRef));
-		$baseRef = dol_trunc($baseRef, 120, 'right', 'UTF-8', 1);
-		if ($baseRef === '') {
-			$baseRef = 'BANK-LINE';
-		}
-
-		$directRef = $baseRef;
-		if ($attempt > 1) {
-			$attemptSuffix = '-' . $attempt;
-			$maxBaseLength = max(1, 120 - dol_strlen($attemptSuffix));
-			$directRef = dol_trunc($baseRef, $maxBaseLength, 'right', 'UTF-8', 1) . $attemptSuffix;
-		}
-		if (!$this->supplierInvoiceRefExists($supplierId, $directRef)) {
-			return $directRef;
-		}
-
-		$suffix = max(2, $attempt + 1);
-		while ($suffix <= 9999) {
-			$suffixLabel = '-' . $suffix;
-			$maxBaseLength = max(1, 120 - dol_strlen($suffixLabel));
-			$testRef = dol_trunc($baseRef, $maxBaseLength, 'right', 'UTF-8', 1) . $suffixLabel;
-			if (!$this->supplierInvoiceRefExists($supplierId, $testRef)) {
-				return $testRef;
-			}
-			$suffix++;
-		}
-
-		$fallbackSuffix = '-' . date('YmdHis');
-		$maxBaseLength = max(1, 120 - dol_strlen($fallbackSuffix));
-		return dol_trunc($baseRef, $maxBaseLength, 'right', 'UTF-8', 1) . $fallbackSuffix;
-	}
 
 	/**
 	 * Check whether a supplier invoice external reference already exists.

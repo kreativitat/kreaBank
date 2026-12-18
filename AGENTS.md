@@ -1,5 +1,149 @@
 # AGENTS.md — KreaBank
 
+## Reviewed Uber settlements
+
+- `KreaBankUberSettlementTrait` connects complete KreaEats payout evidence to a
+  positive imported EUR credit through an explicitly configured clearing account.
+  Keep the existing service/native lifecycle, exact cents, owned accounts, signed
+  review, duplicate guards and one atomic bank/KreaEats transaction. Never feed
+  payout advice to automatic matching or create invoice payments/adjustment plugs.
+- `admin/uber.php` stores only current-company store/account mappings. Cash
+  clearing accounts use native `LIQ` transfer semantics. Bank Undo retains the
+  transfer and KreaEats association; document association is a separate status.
+  See [Uber settlements](doc/UBER_SETTLEMENTS.md) for dependencies and disposable
+  port 33317 checks. Deployment configures no mappings and executes no settlement.
+
+## Opening reconciliation
+
+- Persist snapshot JSON with escaped Unicode and verify declaration/audit readback
+  before commit. Legacy installations can have Latin-1 module tables alongside
+  Unicode native bank rows; never normalize or discard original source characters.
+- `admin/opening.php` is the setup-only, explicit preview/confirmation flow for
+  `KreaBankOpeningBalance`. Storage installation is POST-only. One immutable
+  company/account opening records the official previous-day booked balance and
+  audit; native reconciliation plus an optional exact `SOLD` difference commit
+  atomically. Preserve original staged statuses/links and existing native matches.
+- Historical acceptance is the separate `opening_reconciled` projection; never
+  forge a native link or assign normal matched status. Pending counts, statement
+  filters, worklist, History and monthly reports must agree. Recheck the boundary
+  under ordinary execution locks; protect it from scalar/batch Undo and staged
+  or legacy statement deletion. Start-date transactions remain ordinary work.
+- See [opening reconciliation](doc/OPENING_RECONCILIATION.md). Its database suites
+  use only the guarded disposable port 33317 fixture; deployment never applies an
+  opening or enables jobs.
+
+## Continuous integration
+
+- 2026-11-15: GitHub Actions runs every non-database PHP test and Node CJS suite with Dolibarr 24 source on PHP 8.1/8.3. Missing private parser fixtures skip explicitly; database suites remain restricted to their documented disposable fixtures.
+
+## Native request filters
+
+- 1.20.53: History Undo nonce input uses native `GETPOST(..., 'aZ09')`. Dolibarr 24
+  does not support `alphanum`; its fallback can discard the nonce. Keep the native
+  request-helper regression alongside synthetic controller checks.
+
+## Unified existing-movement selector
+
+- 1.20.51: The list has no standalone Search row action/panel. The layers selector
+  supports one or more same-day existing movements. A singleton uses a signed
+  `selected_native` review through `reconcileLine()`, never a one-member batch.
+  `KreaBankWorklistSelectionTrait` signs/rechecks exact source/target and linked
+  facts under existing locks; scalar completion clears only that user's stale
+  staged draft. Groups retain all existing batch invariants. Competing singles
+  and exact groups leave advisory selection manual. Other-account correction
+  belongs only in the row's payment-bank column, never in selector allocation.
+- 1.20.52: The selector accepts staged sources only; legacy imports already occupy
+  native ledger rows and need duplicate review before choosing another row. Legacy
+  workspace search is unchanged.
+- 1.20.62: The selector has no text-search or editable batch-name field. Keep
+  Save draft separate from Review selection and final approval, with native
+  descriptive tooltips. The list defaults to 10 rows; explicit limits persist.
+
+## Advisory bank rules
+
+- 2026-11-15: Rule management uses permission `15656004`. Preserve historical KreaBank rights and legacy KreaTaxMatch `156564`; check definitions and orphan user/group grants before registering a newly allocated right.
+- 2026-11-15: `KreaBankRule` and `KreaBankRuleServiceTrait` add selected-line advice only. Sign the exact rule/source/target/conflict snapshots, recheck them under existing reconciliation locks, and commit usage with the audit. Never pass rule evidence to unattended or bulk matching. New rules are inactive; schema installation is explicit and idempotent. Accounting/VAT quick-entry values are review hints by user choice. See [bank rules](doc/BANK_RULES.md).
+
+## Reviewed invoice differences
+
+- 2026-11-15: `KreaBankWriteOff` and its service/native traits extend only signed selected-line `manual_writeoff` approvals through `reconcileLine()`. Lock company-local configuration and exact source/invoice/payment facts; require both limits and active reason accounts. Customer closure uses native codes; never force supplier residuals paid. Audit and undo preserve the native bank evidence and reverse only the created payment. Never feed this action to the matcher or learning. See [payment differences](doc/WRITE_OFF.md).
+
+## Separate reconciliation list
+
+- Recorded customer bank-transfer enrichment is owned by `KreaBankCustomerTransfer`.
+  Accept native mode codes `TRF`/`VIR`, not numeric IDs or translated labels.
+  Keep one existing receipt/native target across its complete owned invoice
+  allocations, require exact decimal evidence, and sign/recheck the receipt facts.
+  This creates no customer payment or allocation. Enrichment is an explicit
+  manual-review opt-in; unattended scans keep their original candidate evidence.
+  Other payment methods and the shared safe matcher retain their contracts.
+- Existing unpaid salary/tax payment advice is list-only in
+  `KreaBankPlannedPayment`; never add salaries to the unattended/bulk matcher.
+  `recordpayment.php` creates only native payments for existing parents under
+  owned source/account/parent/payment locks and a single-use displayed context.
+  Keep reconciliation separate, preserve salary employee visibility, and block
+  possible duplicate/unbanked payments. The native standalone salary/tax forms
+  do not provide this locking contract. See [list](doc/RECONCILIATION_LIST.md).
+
+- 1.20.50: New pending batches use only the source booking day, including retained
+  selections and locked execution. `KreaBankPaymentBatchSuggestion` preselects
+  only a unique exact signed-decimal subset from complete unsearched candidates;
+  bounded/ambiguous results remain manual. Preserve saved inputs and historical
+  active groups/undo. GET advice performs no financial mutation.
+- Native payment-dialog cancellation preserves the list and scan state. Only an
+  unprevented native payment POST attempt requests a one-row refresh; consume
+  `refresh_payment` into
+  the canonical paused `payment_return` view. Never invalidate the full scan on
+  every GET or restart analysis from the modal close callback.
+- Native popup handlers create the iframe after capture listeners: install its
+  watcher in the next task, not a capture microtask. Native invoice Cancel is a
+  submit input; intercept it before required-field validation and close only its
+  exact iframe-owned dialog. Evaluate final submit-event prevention at close so
+  invalid attempts cannot erase a genuine attempt or trigger a spurious refresh.
+
+- 1.20.49 removes the row More options panel and its POST actions. Skip line,
+  quick tax creation and quick supplier invoice creation are retired everywhere;
+  reject stale actions rather than mapping them to ordinary movement creation.
+  Preserve historical records. Remaining draft advice/validation uses
+  `KreaBankDraftInvoiceReview` with exact persisted amounts and complete identity;
+  date-only or amount-only evidence never qualifies.
+
+- `reconciliationlist.php` is additive; keep `reconcile.php` and its assets unchanged
+  when maintaining this feature. Use native header filters/pagination, explicit
+  staged/native IDs, signed row reviews and the existing matcher/service.
+- Payment batches group existing native movements through the shared service
+  trait and normalized mappings. Preserve exact signed amounts, all components,
+  atomic audit/undo, private drafts and claim guards. Never create a duplicate
+  aggregate movement. Read projections/monthly reports must verify every member.
+- The third operational tab, **Reconcile**, opens this list, using `search_account` for an owned selected bank. Keep the header button and removed sidebar shortcut absent.
+- The new list defaults to newest booking date first; explicit sort choices persist. Keep the legacy selected-line queue oldest-first.
+- Automatic matching is limited to native page-size targets; **More** validates the current session generation/cursor and grants one bounded next batch.
+- Action returns retain unchanged scan summaries. Prepared display envelopes
+  stay on one native page for a fixed 120 seconds and one authorized continuation;
+  bind current actor/company/filter/rights/employee scope and recheck target
+  visibility. Invalidate changed/shared targets and amount/date peers, fence old
+  workers, and always bypass presentation caching for financial confirmation.
+- See [the reconciliation list](doc/RECONCILIATION_LIST.md) for migration,
+  rollback and strictly disposable database checks. No GET-time batch DDL or jobs.
+
+## Monthly reports
+
+- `balances` is the first/default view: January-to-selected-month bank/Dolibarr
+  closes and raw bank-minus-Dolibarr differences, then cumulative pending bank
+  movements. Reuse one owned evidence load; preserve each month's cutoff/opening
+  and global claims. Missing evidence remains unknown. Comments are not saved;
+  the workbook-style CSV and print contain the two complete sections. See
+  `lib/kreabank_monthly_balances.lib.php` and `test/test_monthly_balances.php`.
+- `monthlyreport.php` and `KreaBankMonthlyReport` are read-only current-evidence
+  reports, not a second matcher or historical close/approval system. Keep exact
+  owned-account amounts, both booking-date cutoffs, carried open items and explicit
+  unknown/provisional bank balances. Never use the native ledger as a bank anchor.
+- Monthly reports have their own active tab before History. Keep historical report
+  figures separate from the shared current-balance panel; use the compact toolbar
+  and preserve exact account/month balance bindings through views and exports.
+- See [monthly reporting](doc/MONTHLY_REPORTS.md) for the report contract, UI
+  reference, guarded disposable database suite and deployment file set.
+
 ## Purpose & Scope
 
 - 2026-07-16: KreaBank imports bank statement data into module staging tables, proposes matches against Dolibarr bank, payment, and invoice records, and materializes or reuses native bank lines only during reconciliation.
@@ -9,8 +153,8 @@
 - 2026-07-16: Keep one reconciliation path through `KreaBankService`, `KreaBankNativeBankAdapter`, and `KreaBankMatcher`; do not introduce a second matching or execution engine.
 - 2026-07-16: Automatic safe matching requires an exact amount signal, a strong identity signal (`ref_payment`, `ref_exact`, `iban`, or `pattern_iban`), the configured score threshold, and at least a 35-point lead over the second valid candidate. Automatic batch approval and bulk/manual preselection must use `KreaBankService::getSafeSuggestion()`.
 - 2026-11-01: Explicitly reviewed bulk selections use manual `bulk_manual` reconciliation, including weak suggestions approved by the user. Require CSRF, current write permissions, the review checkbox and a session-signed, unexpired exact displayed pair; recompute suggestions and reject changed pairs. Never relax unattended matching to implement manual approval.
-- Customer credit-note refunds use the dedicated `customer_credit_note` type on outgoing company-currency lines and native negative customer payments. Keep supplier credit notes excluded. Reject converted credit, stale balances, already allocated bank rows and wrong-company targets; ordinary invoices retain their normal directions.
-- 2026-07-16: The manual reconciliation controller accepts `native_bank` checkbox and drag/drop assignments; customer credit-note checkboxes use the separately signed refund review described below. Payments and invoices remain supported through bulk, suggestion, and quick-entry service workflows.
+- Customer credit-note refunds use the dedicated `customer_credit_note` type on outgoing company-currency movements, with native negative customer payments. Supplier credit notes remain excluded and ordinary invoices retain their existing direction rules.
+- 2026-07-16: The manual reconciliation controller intentionally accepts only `native_bank` checkbox and drag/drop assignments. Payments and invoices remain supported through bulk, suggestion, and quick-entry service workflows.
 
 ## Database & Schema Notes
 
@@ -43,7 +187,7 @@
 
 ## Technical Debt / Open Issues
 
-- Supplier-credit-note refunds remain unsupported; do not expose them as ordinary invoice candidates.
+- Supplier credit-note refunds remain unsupported.
 - 2026-07-16: Define and enforce a complete multicurrency reconciliation contract before allowing automatic foreign-currency invoice payments; current invoice payment creation is primarily company-currency oriented.
 - 2026-07-16: Replace the unconditional `VIR`/`CHQ` payment-mode fallback with an explicit configured or user-confirmed payment mode, or a separately tested bank-description classifier, before relying on generated payment method metadata for accounting reports.
 
@@ -77,11 +221,12 @@
 
 ## Account navigation
 
+- 1.20.66: Native `bankentries_list.php` uses only its table filters. Suppress the shared movement status switch and account filter panel through the header's `showFilters` flag; retain the banking header, scoped balances, direct filtered links, entry-detail controls and statement numbering.
 - The banking workspace keeps the native Dolibarr left menu visible. Use supported hooks and scoped CSS; do not patch core bank pages. Native account tabs are hidden, not extended with extra workspace tabs.
 - `lib/kreabank_navigation.lib.php` owns account-context URLs, ownership checks and shared navigation. `account_context` is explicit per request, never session-global.
-- Keep six operational banking tabs: movements, bank statement, statements, reconciliation, connections and history. The bank statement tab aggregates imported content; statements retains import list/detail. Accounts and account-tool pages are separate, without operational tabs; account references in the overview open movements, with a pencil icon in the right-aligned Actions column opening its native detail/tool page. Import is an action in statements. Transfers and cheque deposits use their existing native left-menu entries. Automatic reconciliation is accessible only through module configuration, never operational tabs or the left menu. Do not add a second standalone banking heading. Do not reintroduce a floating account-tools dropdown.
-- Keep filters outside the navigation header: operational pages have only an owned-bank-account selector; the standalone accounts overview uses compact account-type view links (`kind`: `all`, `bank`, `cash`, `closed`). Do not carry `kind` into operational queries, forms, URLs or scans. The accounts overview ignores stale `account_context`; its type filter always stays within the active owner company. Closed-account reconciliation and feed eligibility remain unchanged. `php test/test_account_filters_database.php` uses only the same guarded disposable database on port 33317.
-- Account context uses direct current-company ownership, not shared account access. List/count/scan filters must agree before pagination. The audit log is explicitly company-wide.
+- Keep six operational banking tabs in this order: bank statement, statements, the new reconciliation list, monthly reports, movements and history. Movements also remains in the native left menu directly below New financial account as a standalone global list without operational tabs. Its editable account/search_account filters never become workspace context and retain ba.ref. Only fixed native id/ref or explicit account_context select the workspace Movements view, which retains six tabs and removes ba.ref through completeArrayFields without rewriting user preferences. Validate ownership for both fixed context and editable account filters. The Reconcile tab opens `reconciliationlist.php`; retain the old `reconcile.php` controllers, assets and direct routes as dormant legacy tools. Connections retains its direct route without an operational tab. The bank statement tab aggregates imported content; statements retains import list/detail. Accounts and account-tool pages are separate, without operational tabs; bank references and pending counts in the overview open the account-scoped reconciliation list (cash accounts retain native Movements), with a pencil icon in the right-aligned Actions column opening its native detail/tool page. Import is an action in statements. Transfers and cheque deposits use their existing native left-menu entries. Automatic reconciliation is accessible only through module configuration, never operational tabs or the left menu. Do not add a second standalone banking heading. Do not reintroduce a floating account-tools dropdown.
+- Keep filters outside the navigation header: unscoped operational pages have only an owned-bank-account selector; selected-account pages show its reference and label beside Banking instead of the company name, with no account switch; combined views show All accounts; the standalone accounts overview uses compact account-type view links (`kind`: `all`, `bank`, `cash`, `closed`). Do not carry `kind` into operational queries, forms, URLs or scans. The accounts overview ignores stale `account_context`; its type filter always stays within the active owner company. Closed-account reconciliation and feed eligibility remain unchanged. `php test/test_account_filters_database.php` uses only the same guarded disposable database on port 33317.
+- Account context uses direct current-company ownership, not shared account access. List/count/scan filters must agree before pagination. The audit log is explicitly company-wide and loads/renders only in all-account History.
 - `php test/test_navigation.php` loads installed Dolibarr source without bootstrapping or opening a database. Use `KREABANK_DOLIBARR_ROOT` if source is elsewhere.
 - After deploying 1.14.4, refresh only KreaBank menu/hook/CSS registration; do not disable/re-enable the module or change scheduler settings. See `doc/NAVIGATION.md`.
 
@@ -115,8 +260,8 @@
 - `php test/test_company_isolation_database.php` extends ONLY the disposable local MariaDB fixture and covers these boundaries plus the equal-amount/date invoice tie.
 
 - `accounts.php` is the company-owned banking entry point. Native account-list GETs route here for KreaBank readers. Balances use native operation dates; pending counts include imported evidence only. Never show a combined monetary total across currencies.
-- The `leftblock` menu hook renames only the native account-list entry to Account list (pt_PT: Lista de contas), preserving its URL, permissions and position.
-- Always preserve the native Dolibarr left menu and its responsive behavior. Hide only the duplicate native account tab bar within the banking workspace. Avoid explanatory banners and duplicate account navigation.
+- For internal workspace readers, the `leftblock` hook retains the native Entry list as Movements directly below New financial account, preserving its URL, permissions and enabled state. It removes the level-one Account list and old Reconcile links plus the separate reconciliation-list shortcut; retain the Banks/Cash heading as the account entry point. Keep the existing KreaTax fiscal/bank report at level one after native bank siblings and before the next section, preserving its URL/permissions. Physical order must match native sibling sorting before reindexing; Eldy checks adjacent integer keys after a preserved-key sort. The installed-renderer regression is `php test/test_navigation_native_menu.php`. Native-only menus remain unchanged. Account tools show only details, documents and annual reports; hidden native tools retain direct routes.
+- Always preserve the native Dolibarr left menu and its responsive behavior. Hide the duplicate native account tab bar and the isolated account banner on ordinary movement lists within the banking workspace; retain native action confirmations and account tools. Avoid explanatory banners and duplicate account navigation.
 
 - Menu permission expressions run through native `verifCond()` and its function whitelist. Use supported property/permission checks; `empty()` is not allowed on the deployed Dolibarr 24 evaluator. `php test/test_navigation_permissions.php` evaluates the descriptor conditions with installed native source and no database.
 
@@ -165,7 +310,9 @@
 
 ## TPA settlement receipts
 
-- The existing automatic runner has an opt-in company `TPA_ENABLED` flag, default off. Recognize complete FECHO TPA terminal/period or merchant/terminal/batch identities through `KreaBankMatcher::tpaSettlementIdentity()`. The word TPA alone never authorizes a receipt. Preserve printed leading zeroes (distinct settlement streams) and scope staged duplicate identities to the booking day; counters can recur on later dates.
+- 1.21.6: `KreaBankAutomaticReceiptRules` owns configurable company receipt recognition in `KREABANK_AUTO_NATIVE_RECEIPT_RULES`. UNICRE/FECHO TPA are setup examples only, never runtime fallbacks. Admin first save is required after upgrade; missing/invalid/empty rules stop receipts while existing native matching continues. The runner, duplicate checks and execution share this engine; reject overlaps and retain canonical rule snapshots in receipt audits. Keep verified provider payload/hash/reference checks, ownership and atomic posting. See `doc/TPA_RECEIPTS.md` for limits, UI reference and upgrade/rollback.
+
+- The existing automatic runner has an opt-in company `TPA_ENABLED` flag, default off. Recognize only a unique enabled saved receipt rule; the supplied FECHO TPA examples capture complete terminal/period or merchant/terminal/batch identities. The word TPA alone never authorizes a receipt. Preserve printed leading zeroes (distinct settlement streams) and scope staged duplicate identities to the booking day; counters can recur on later dates.
 - `KreaBankService` checks persisted positive company-currency evidence, current owner account selection, duplicates, feed conflicts, restricted accounts, possible native entries and unbanked customer payments before creating a native receipt with the explicitly selected active native `TPA_PAYMENT_MODE` through the shared adapter. Missing, inactive or foreign-scope payment modes fail closed. This creates no sales invoice or invoice payment.
 - Account/staging/native range locks and the shared finalizer commit receipt, source mapping and `auto_tpa` audit together; no pattern training. Preserve original evidence. Existing safe native matching remains unchanged.
 - `php test/test_tpa_receipts.php` is pure. `php test/test_tpa_receipts_database.php` extends ONLY the guarded disposable port 33317 fixture. See `doc/TPA_RECEIPTS.md`; test-installation jobs remain disabled.
@@ -174,12 +321,24 @@
 
 ## Payment account review
 
+- `getWorklistPaymentAccountReview()` adds list-only, exact same-day amount
+  advice when there is no eligible full-amount native choice in the source bank.
+  Keep this possible bank issue independent of Match and strong automatic
+  identity. Preserve all raw ambiguity/overflow and native correction guards;
+  only one complete eligible movement gets a signed bank-column correction.
+  Never restore the separate other-bank selector section. See the guarded
+  `test_worklist_payment_account_review_database.php` and pure bank-column suite.
 - `KreaBankService::getPaymentAccountReview()` accepts explicit staging IDs and
-  checks current-company invoice payments in other owned accounts. It returns
+  checks current-company invoice, salary and tax payments in other owned accounts.
+  It returns
   review evidence only; never feed these records into cross-account execution.
 - Exact signed persisted amount/currency and nearby booking dates are required,
   with a complete payment/check reference or, when the bank reference is absent,
-  the complete name of the single fully allocated invoice counterparty. Names are
+  the complete name of the single fully allocated invoice counterparty or salary
+  employee. Salary visibility follows native base read/hierarchy rights; correction
+  also requires native write and binds exact parent/payment/employee/link facts.
+  Tax warnings require a specific liability/payment reference or a complete
+  period-bearing label. Names are
   review evidence only, never strong identity for unattended matching. Suspected
   errors block automatic-native and TPA execution and bulk approval. Bulk review/correction uses the existing native
   bank movement form; preserve payment allocations, accounting and reconciliation
@@ -257,18 +416,18 @@
   reconciliation flows, including taxes. Do not introduce record-type-specific
   layouts or oversized warning banners.
 
-- `reconcile.php` keeps the existing controller and shared service calls. Scoped
-  presentation assets are `css/reconcile.css`, `js/reconcile.js` and
-  `js/reconcile-supplier.js`; include all three when deploying this workspace.
+- The legacy `reconcile.php` address redirects to the selected-line include. Its
+  surviving presentation assets are `css/reconcile.css` and `js/reconcile.js`.
 - Pending search filters the bounded loaded queue (up to 200 lines); the full
   pending view remains accessible. Mobile starts with the queue collapsed.
   Matching and creation have separate panels and explicitly labelled actions.
 - Allocation feedback sums original hidden decimal strings; two-decimal display
   must never rewrite POST amounts. The service remains authoritative for amount,
   company, permission, lock, duplicate and safe-match validation.
-- Creation choices must retain explicit submit actions, including implicit Enter
-  submission. Supplier invoices require product-line review; keep dialog focus
-  containment, Escape and return focus. Failed creation retains reviewed inputs.
+- Ordinary bank creation retains its explicit submit action, including implicit
+  Enter submission, and failed creation retains reviewed inputs. Supplier invoice
+  and tax creation are retired; keep native payment-dialog cancellation separate
+  from financial submission.
 - `php test/test_reconcile_workspace.php` renders the actual view without an ERP
   bootstrap or database. Its `--html <case> [locale]` output intercepts every
   submission for browser checks. `node test/test_reconcile_workspace.cjs` checks
@@ -285,13 +444,14 @@
   See `doc/RECONCILIATION_UI.md` and the pure/disposable `test_account_correction`
   suites. Bulk account warnings retain their native correction links.
 
-- A signed one-by-one `selected_native` review may approve an exact existing
-  native movement in the statement account despite an other-account warning.
-  Sign the context and warning state; revalidate them with source/target ownership,
-  amount, currency and locks, and retain the warning in the atomic audit. This
-  changes no other-account payment or account. Bulk/matched, unattended and
-  invoice/payment creation keep their warning gate. Validate with the synthetic
-  controller/view suites and guarded `test_manual_native_account_review_database.php`.
+- Wrong-account payment evidence blocks all approvals, including signed
+  `selected_native` choices and retained selector drafts. Preserve the full
+  review/truncation state; never promote an arbitrary or incomplete warning.
+  The list displays the actual recorded bank with an accessible exclamation,
+  an eligible reviewed correction dialog and disabled reconciliation. Recheck
+  after correction; no cross-account payment becomes a reconciliation target.
+  Validate with the worklist/controller/view suites and guarded
+  `test_manual_native_account_review_database.php`.
 
 ## Existing tax reconciliation
 
@@ -326,4 +486,73 @@
   checks and `test/test_draft_invoice_review_database.php` cover this flow; the
   latter uses only the guarded disposable localhost:33317 fixture.
 
-- Selected-line customer refunds can combine explicitly selected credit-note cards against one outgoing movement. Authenticate each displayed allocation with the shared signed review, recompute candidates on POST and recheck all rows under the service transaction. Do not preselect a split refund or feed it into unattended approval.
+## History safety
+
+- `KreaBankHistory` reuses the read-only combined statement projection, preserves
+  source/native namespaces and verifies audit association and payment-group members.
+  History GETs never construct the execution service. Keep independent table
+  filters/pagers, the fixed 5,000-source window and per-currency totals.
+- Scalar Undo requires a single-use displayed snapshot, current owner company and
+  permissions, exact locked source/native facts and atomic audit/commit. Preserve
+  imported statement references so undone lines remain available for review.
+  Groups use the existing group controller. See `doc/LISTS.md`; regression checks
+  are `test/test_history.php` and guarded disposable `test/test_history_database.php`.
+
+## Existing-movement creation guard
+
+- `KreaBankService::assertNoExistingMovementForCreation()` runs before every selected-line
+  creation choice and inside `createQuickEntryAndReconcile()`. Same owned account, exact
+  signed persisted amount and booking date within tolerance block creation, whatever the
+  reconciled state; movements mapped to another imported line are distinct evidence.
+  Only the user's confirmation of the exact current list overrides, with an
+  `existing_movement_override` audit. Rule entries and truncated searches never override.
+- `reconcileLine()` repeats the check inside its transaction before any flow materializes a
+  movement. `reconcile.php` holds the audited confirmation per line for 15 minutes
+  (`confirm_existing_movements`); matched/bulk/list and unattended paths fail closed.
+- A native movement with a `kreabank_statement_line.fk_native_bank_line` mapping belongs to
+  that line only: never offer or accept it for another line, whatever its native `rappro`.
+- `KreaBankTransferGuard` (hooked on native `transfer.php` add) is read-only review: a leg
+  repeating an owned same-amount, nearby-date movement is refused until the identical
+  transfer is entered again (5 s–10 min). Keep `audit_type` values within 32 characters.
+- `php test/test_reconciliation_fireproof_database.php` replays everyday mistakes with
+  native invoices/payments on the guarded disposable fixture only.
+- Statement deletion checks reconciled lines under account/statement/line locks in one
+  transaction with its audit. Never move that check or the audit outside the transaction.
+- Table checks run once per `KreaBankService::schemaFingerprint()` (stored globally in
+  `KREABANK_SCHEMA_FINGERPRINT`, cleared on module activation). Never add per-request DDL.
+- `kreabankIsTokenValid()` intentionally accepts the current and the next-request session
+  token: both are session secrets and background/multi-tab POSTs need the latter when
+  per-call token renewal is enabled.
+- `php test/test_existing_movement_guard.php` is pure; its database counterpart uses ONLY
+  the guarded disposable localhost:33317 fixture.
+
+## Line workspace inside the reconciliation list
+
+- `reconcile.php` is only a permission-checked redirect. The selected-line workspace
+  lives in `line_workspace.inc.php`, included by `reconciliationlist.php` for
+  `workspace=1` or its explicitly listed POST actions. References to the old
+  controller above mean this workspace. Its surviving assets are
+  `css/reconcile.css` and `js/reconcile.js`.
+- Keep workspace and list action names disjoint and the routed list explicit.
+  The include has no bootstrap and refuses direct requests.
+  `kreabankWorkspaceUrl('reconcile')` is the URL builder; never link to the retired
+  controller. `php test/test_line_workspace_route.php` checks the routing contract.
+- 1.20.49 removes More options and its four list actions, plus skip, tax creation
+  and supplier invoice creation everywhere. Do not restore these retired features
+  or the deleted supplier-dialog script. Preserve the unified existing-movement selector, batches, ordinary bank
+  movements and the other signed legacy workspace reviews.
+
+## Status filters and reviewed list Undo
+
+- Reconciliation-list status admission/counts use persisted link integrity and actor-private batch drafts before matching. Draft is a private selection; Review is an integrity warning, never a no-match result. Keep counts scoped to the other filters; incomplete derived-filter counts remain unknown. Hide empty exceptional tabs without removing their routes.
+- List scalar Undo reuses fresh History snapshots and single-use scoped nonces through `lib/kreabank_worklist_undo.lib.php`, then the existing locked service. Groups keep complete-batch Undo; reviewed payment differences retain their native reversal. Cancellation is a local dialog close. Include the target native movement in scan invalidation dependencies.
+- History components pair documents/payments with explicit `native_bank_line_id`, never proximity/order. Customer transfer metadata alone follows native `getEntity('societe')` customer sharing; all financial parents still require direct owner-company scope, refreshed at display and execution.
+- `test_worklist_status.php`, `test_worklist_undo.php` and the view/controller suites are database-free. The status database suite uses only the guarded disposable automatic-reconciliation fixture.
+
+## Automatic receipts and ordinary owned transfers
+
+- 1.20.71 adds `OWN_TRANSFERS_ENABLED`, independent of restricted account maps. Keep the shared service and native adapter; never lower the ordinary matcher's score or identity requirements. `KreaBankOwnTransferEvidence` checks explicit transfer direction plus complete current-company legal identity or exact owned IBAN. Duplicate canonical names across companies disable name-only proof. Never infer ownership from account suffixes.
+- Require exact opposite signed persisted amounts, currency, both selected directly owned accounts, unique source claims and complete reciprocal native links. Reuse native transfers, including one completed peer with its intact owned mapping. Create both `VIR` legs only when neither side has possible native evidence; no expense or invoice payment creation. Preserve opening cutoffs and restricted-account policy.
+- `KreaBankReconciliationLock` retains the existing company runner lock name and balances recursive acquisitions. Both direct transfer executors and native transfer POSTs share it; native requests hold authorized endpoint-owner locks through shutdown. Native duplicate-check failures stop the write. Do not wrap the native request in another SQL transaction.
+- TPA duplicate identity is scoped to booking day and exact amount; distinct amounts require intact evidence. Exact UNICRE descriptors additionally require persisted provider payload/hash/source identity. Reuse only unclaimed, unlinked native receipts with exact identity and amount. Unidentified equal amounts and contradictory evidence remain manual. Native references longer than 50 characters use a deterministic hash suffix; full source evidence is retained.
+- The existing runner reserves up to 10 of its 50 evaluations for recognized receipts/transfers, with a separate priority cursor and six-second between-line priority budget. Explicit previews advance neither cursor. Test with the pure evidence/reference/lock suites and the guarded `test_own_transfers_database.php`, `test_automatic_priority_database.php`, `test_tpa_receipts_database.php` and `test_reconciliation_lock_database.php` on disposable port 33317 only.

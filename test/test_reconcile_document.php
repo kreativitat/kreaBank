@@ -53,6 +53,7 @@ class DirectReviewFixtureService
 		$this->line['status'] = $this->partial ? 1 : 2;
 	}
 	public function createQuickEntryAndReconcile(...$args) { $this->reconcileLine(...$args); }
+	public function assertNoExistingMovementForCreation(...$args) {}
 	public function createQuickSupplierInvoiceAndReconcile(...$args) { $this->reconcileLine(...$args); return array('invoice_id'=>22,'invoice_ref'=>'SYNTHETIC'); }
 	public function createQuickTaxContributionAndReconcile(...$args) { $this->reconcileLine(...$args); return array('social_contribution_id'=>22); }
 }
@@ -84,7 +85,7 @@ function submitDirectReview($nativeWrite = true, $account = 81)
 	$queueNext = kreabankReconcileQueueIds(GETPOST('queue_next'));
 	$queueSearch = GETPOST('queue_search');
 	$reportActionException = static function ($e, ...$args) { $GLOBALS['events'][] = array('error', $e->getMessage()); };
-	$source = file_get_contents(__DIR__ . '/../reconcile.php');
+	$source = file_get_contents(__DIR__ . '/../line_workspace.inc.php');
 	$start = strpos($source, "if (\$action === 'confirm_document') {");
 	$end = strpos($source, "if (\$action === 'batch_safe'", $start);
 	if ($start === false || $end === false) { throw new LogicException('Review direct approval controller boundary'); }
@@ -102,7 +103,7 @@ function loadDirectQueue($lineId, $params, $queueContinue, $account = 81)
 	$queueOrder = kreabankReconcileQueueIds($params['queue_order'] ?? '');
 	$queueNext = kreabankReconcileQueueIds($params['queue_next'] ?? '');
 	$queueSearch = $params['queue_search'] ?? ''; $selectedLine = null;
-	$source = file_get_contents(__DIR__ . '/../reconcile.php');
+	$source = file_get_contents(__DIR__ . '/../line_workspace.inc.php');
 	$start = strpos($source, '$requestedLineId = (int) $lineId;');
 	$end = strpos($source, "\n\tif (\$selectedLine) {", $start);
 	if ($start === false || $end === false) { throw new LogicException('Review pending selection boundary'); }
@@ -116,15 +117,15 @@ function loadDirectQueue($lineId, $params, $queueContinue, $account = 81)
 function submitQueueAction($action)
 {
 	global $service, $user, $langs;
-	$canNativeWrite = true; $canQuickSupplierInvoice = true; $canQuickTaxEntry = true;
+	$canNativeWrite = true;
 	$queueContinue = false; $lineId = GETPOSTINT('line_id');
 	$quickEntryFailed = false; $quickEntryFormState = array();
 	$reportActionException = static function ($e, ...$args) { $GLOBALS['events'][] = array('error', $e->getMessage()); };
 	$sanitizeUiErrorMessage = static function ($value) { return $value; };
-	$source = file_get_contents(__DIR__ . '/../reconcile.php');
-	$following = array('reconcile'=>'quick_assign', 'quick_assign'=>'quick_entry', 'quick_entry'=>'skip_line');
+	$source = file_get_contents(__DIR__ . '/../line_workspace.inc.php');
+	$following = array('reconcile'=>'quick_assign', 'quick_assign'=>'quick_entry', 'quick_entry'=>'end');
 	$start = strpos($source, "if (\$action === '" . $action . "' &&");
-	$end = strpos($source, "if (\$action === '" . $following[$action] . "' &&", $start);
+	$end = $action === 'quick_entry' ? strpos($source, '$pendingLines = array();', $start) : strpos($source, "if (\$action === '" . $following[$action] . "' &&", $start);
 	if ($start === false || $end === false) { throw new LogicException('Review reconciliation action boundary'); }
 	eval(substr($source, $start, $end - $start));
 	return $queueContinue;
@@ -180,14 +181,10 @@ $service->suggestions[] = array_merge($service->suggestions[0], array('doc_type'
 	'amount_open'=>-47.66, 'bank_account_id'=>81));
 $callbacks = kreabankManualReviewCallbacks($service, 3, 100);
 $choices = $callbacks['prepareDocumentReviews']($service->line);
-checkDirect(array_keys($choices) === array('native_bank__24') && $choices['native_bank__24']['other_account_warning']
-	&& !$choices['native_bank__24']['preselected'], 'Other-account evidence permits only an explicit same-account native choice');
+checkDirect($choices === array(), 'Other-account evidence blocks every direct approval until corrected');
 checkDirect($callbacks['prepareReviewRow']($service->line) === null, 'Matched review remains blocked by the same warning');
 $request['review_doc'] = 'native_bank__24';
-$request['review_signature'] = kreabankBulkReviewSignature($choices['native_bank__24'], '7|9|81', $request['review_expires'], $_SESSION['kreabank_bulk_review_secret']);
-checkDirect(submitDirectReview() !== null && count($service->executions) === 1
-	&& $service->executions[0][1][0]['fk_doc'] === 24 && $service->executions[0][7]['approval_context'] === 'selected_native',
-	'Signed direct approval selects the existing same-account movement without an account-change action');
+checkDirect(submitDirectReview() === null && !$service->executions, 'An old same-account card cannot bypass the account correction gate');
 resetDirectReview();
 $service->suggestions[0] = array_merge($service->suggestions[0], array('doc_type'=>'native_bank', 'bank_account_id'=>81, 'amount_open'=>-47.66));
 $row = kreabankManualReviewCallbacks($service,3,100)['prepareDocumentReviews']($service->line)['native_bank__22'];
@@ -247,18 +244,24 @@ foreach (array('tax_id','tax_type_id','tax_payment_mode_id') as $field) {
     $service->suggestions[0][$field]++;
     checkDirect(submitDirectReview()===null && !$service->executions, 'Tax identity and payment method are signed: '.$field);
 }
-foreach (array('reconcile','quick_assign','payment_entry','supplier_invoice','tax_entry') as $flow) {
+foreach (array('reconcile','quick_assign','payment_entry') as $flow) {
 	foreach (array(false, true) as $fail) {
 		resetDirectReview(); $service->fail = $fail;
 		$request += array('selected_docs'=>array('native_bank__22'), 'doc_amount'=>array('native_bank__22'=>'47.66'),
 			'doc_type'=>'native_bank', 'doc_id'=>22, 'allocated_amount'=>'47.66', 'entry_label'=>'Synthetic entry', 'entry_amount'=>'47.66',
-			'entry_submit_action'=>$flow, 'entry_supplier_socid'=>91,
+			'entry_submit_action'=>$flow, 'entry_type'=>'payment', 'entry_supplier_socid'=>91,
 			'entry_product_lines_json'=>json_encode(array(array('product_id'=>51,'qty'=>1,'amount'=>47.66))));
 		$action = in_array($flow, array('reconcile','quick_assign'), true) ? $flow : 'quick_entry';
 		$advance = submitQueueAction($action);
 		checkDirect($advance === !$fail && count($service->executions) === ($fail ? 0 : 1), $flow . ': continue only after successful native service execution');
 		checkDirect(loadDirectQueue(11, $request, $advance)['selected'] === ($fail ? 11 : 12), $flow . ': successful completion follows the displayed successor; failure retains the source');
 	}
+}
+foreach (array('supplier_invoice', 'tax_entry', 'skip_line', 'unknown', '') as $removed) {
+	resetDirectReview(); $request += array('entry_submit_action'=>$removed, 'entry_type'=>'payment', 'entry_label'=>'Test', 'entry_amount'=>'47.66');
+	$denied = false;
+	try { submitQueueAction('quick_entry'); } catch (RuntimeException $e) { $denied = true; }
+	checkDirect($denied && !$service->executions, 'Removed/unknown submit action cannot become an ordinary bank movement: ' . $removed);
 }
 resetDirectReview(); $service->partial = true;
 $request += array('selected_docs'=>array('native_bank__22'), 'doc_amount'=>array('native_bank__22'=>'20.00'));

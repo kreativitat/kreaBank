@@ -45,9 +45,10 @@ if (!$res) {
 }
 
 require_once __DIR__ . '/lib/kreabank.lib.php';
-require_once __DIR__ . '/class/KreaBankService.class.php';
+require_once __DIR__ . '/lib/kreabank_history.lib.php';
+require_once __DIR__ . '/class/KreaBankNativeBankAdapter.class.php';
 
-$langs->loadLangs(array('errors', 'banks', 'kreabank@kreabank'));
+$langs->loadLangs(array('main','banks','bills','companies','salaries','compta','trips','donations','loan','errors','kreabank@kreabank'));
 
 if (!isModEnabled('kreabank')) {
 	accessforbidden();
@@ -55,7 +56,7 @@ if (!isModEnabled('kreabank')) {
 if (!isModEnabled('banque')) {
 	accessforbidden($langs->trans('ModuleBankDisabled'));
 }
-if (!$user->hasRight('kreabank', 'reconciliation', 'read')) {
+if (!empty($user->socid) || !$user->hasRight('kreabank', 'reconciliation', 'read')) {
 	accessforbidden($langs->trans('KreaBankNoPermission'));
 }
 if (!$user->hasRight('banque', 'lire')) {
@@ -65,13 +66,13 @@ if (!$user->hasRight('banque', 'lire')) {
 $action = GETPOST('action', 'aZ09');
 $navigationAccountId = max(0, GETPOSTINT('account_context'));
 $navigationAccount = kreabankNavigationAccount($navigationAccountId);
-$service = new KreaBankService($db, $user, $langs);
+$historyReader = new KreaBankHistory($db, $conf->entity);
 $canNativeWrite = ($user->hasRight('banque', 'modifier') || $user->hasRight('banque', 'consolidate'));
-$historyColumns = array('event_ts' => 'KreaBankWhen', 'description' => 'KreaBankDescription', 'amount' => 'KreaBankAmount', 'links' => 'KreaBankLinkedDocuments', 'strategy' => 'Type', 'status' => 'KreaBankStatus');
+$historyColumns = array('event_ts' => 'KreaBankWhen', 'description' => 'KreaBankDescription', 'amount' => 'KreaBankAmount', 'links' => 'KreaBankLinkedDocuments', 'strategy' => 'Type');
 $auditColumns = array('datec' => 'KreaBankWhen', 'audit_type' => 'KreaBankAction', 'login' => 'KreaBankUser', 'fk_statement_line' => 'KreaBankLine', 'summary' => 'KreaBankAuditPayloadSummary');
 $historySort = kreabankListSort($historyColumns, 'event_ts', 'DESC');
 $auditSort = kreabankListSort($auditColumns, 'datec', 'DESC', 'audit_');
-$nativeEntryLabel = $langs->trans('BankTransaction');
+$nativeEntryLabel = $langs->trans('KreaBankHistoryNativeEntry');
 $undoActionLabel = $langs->trans('KreaBankUndo');
 $requestPage = GETPOSTISSET('pageplusone') ? (GETPOSTINT('pageplusone') - 1) : GETPOSTINT('page');
 if ($requestPage < 0) {
@@ -83,11 +84,11 @@ $auditPageStored = GETPOSTINT('audit_page');
 $page = 0;
 $auditPage = 0;
 if ($isAuditNav) {
-	$page = max(0, $historyPageStored);
-	$auditPage = $requestPage;
+	$page = max(0, min(5000, $historyPageStored));
+	$auditPage = min(5000, $requestPage);
 } else {
-	$page = $requestPage;
-	$auditPage = max(0, $auditPageStored);
+	$page = min(5000, $requestPage);
+	$auditPage = max(0, min(5000, $auditPageStored));
 }
 $limit = GETPOSTINT('limit');
 if ($limit <= 0) {
@@ -116,8 +117,14 @@ if ($action === 'undo' && $user->hasRight('kreabank', 'reconciliation', 'undo') 
 	$reconciliationId = GETPOSTINT('reconciliation_id');
 	$reason = GETPOST('reason', 'alphanohtml');
 	try {
-		$service->undoReconciliation($reconciliationId, $reason);
+		$review = kreabankHistoryTakeUndoReview(GETPOST('undo_review', 'aZ09'), $navigationAccountId);
+		require_once __DIR__ . '/class/KreaBankService.class.php';
+		$service = new KreaBankService($db, $user, $langs);
+		$service->undoReconciliation($reconciliationId, $reason, $review);
 		setEventMessages($langs->trans('KreaBankUndoDone'), null, 'mesgs');
+		$redirect = array_merge(kreabankListParameters(), array('page'=>GETPOSTINT('page'), 'history_page'=>GETPOSTINT('page')));
+		header('Location: ' . $_SERVER['PHP_SELF'] . '?' . http_build_query($redirect), true, 303);
+		exit;
 	} catch (Exception $e) {
 		setEventMessages($e->getMessage(), null, 'errors');
 	}
@@ -125,6 +132,8 @@ if ($action === 'undo' && $user->hasRight('kreabank', 'reconciliation', 'undo') 
 
 $historySearch = trim((string) GETPOST('hist_search', 'restricthtml'));
 $historyDescription = trim((string) GETPOST('hist_description', 'restricthtml'));
+$historyAmount = trim((string) GETPOST('hist_amount', 'none'));
+$historyStatus = trim((string) GETPOST('hist_status', 'aZ09')) ?: 'all';
 $historyDateFrom = trim((string) GETPOST('hist_date_from', 'alphanohtml'));
 $historyDateTo = trim((string) GETPOST('hist_date_to', 'alphanohtml'));
 $historyDirection = trim((string) GETPOST('hist_direction', 'aZ09'));
@@ -145,43 +154,44 @@ if ($historyLinkType === '') {
 if ($historyAuditType === '') {
 	$historyAuditType = 'all';
 }
-if (GETPOST('button_removefilter_x', 'alpha') !== '' || GETPOST('button_removefilter', 'alpha') !== '' || GETPOST('removefilter', 'alpha') !== '') {
-	$historySearch = '';
-	$historyDescription = '';
-	$historyDateFrom = '';
-	$historyDateTo = '';
-	$historyDirection = 'all';
-	$historyLinkType = 'all';
-	$historyAuditType = 'all';
-	$auditSearchWhenFrom = '';
-	$auditSearchWhenTo = '';
-	$auditSearchAction = '';
-	$auditSearchUser = '';
-	$auditSearchLine = '';
-	$auditSearchSummary = '';
-	$page = 0;
-	$auditPage = 0;
-	$offset = 0;
-	$auditOffset = 0;
+$hasListButton = static function ($prefix) {
+	foreach (array($prefix, $prefix . '_x', $prefix . '.x') as $name) { if (GETPOSTISSET($name)) { return true; } }
+	return false;
+};
+$jump = GETPOSTISSET('pageplusone') && GETPOSTISSET('pageplusoneold') && GETPOSTINT('pageplusone') !== GETPOSTINT('pageplusoneold');
+if ($hasListButton('button_removefilter') || GETPOSTISSET('removefilter')) {
+	if (!$isAuditNav) {
+		$historySearch = $historyDescription = $historyDateFrom = $historyDateTo = $historyAmount = '';
+		$historyDirection = $historyLinkType = $historyAuditType = 'all';
+		$page = $offset = 0;
+	} else {
+		$auditSearchWhenFrom = $auditSearchWhenTo = $auditSearchAction = $auditSearchUser = $auditSearchLine = $auditSearchSummary = '';
+		$auditPage = $auditOffset = 0;
+	}
+} elseif ($hasListButton('button_search') && !$jump) {
+	if ($isAuditNav) { $auditPage = $auditOffset = 0; } else { $page = $offset = 0; }
 }
 
 $recent = array();
 $auditRows = array();
 try {
-	$recent = $service->getRecentReconciliations($historyPoolLimit, 0, $navigationAccountId);
-	$auditRows = $service->getAuditHistory($auditPoolLimit);
+	$recent = $historyReader->recent($historyPoolLimit, 0, $navigationAccountId);
+	if ($navigationAccountId === 0) {
+		$auditRows = $historyReader->audits($auditPoolLimit);
+	}
 } catch (Exception $e) {
 	setEventMessages($e->getMessage(), null, 'errors');
 }
 
 $normalizeDateToTimestamp = static function ($value, $endOfDay = false) {
 	$value = trim((string) $value);
-	if ($value === '' || !preg_match('/^\d{4}\-\d{2}\-\d{2}$/', $value)) {
-		return 0;
+	if ($value === '') { return 0; }
+	if (!preg_match('/^(\d{4})-(\d{2})-(\d{2})$/D', $value, $parts) || !checkdate((int) $parts[2], (int) $parts[3], (int) $parts[1])) {
+		return -1;
 	}
 	$ts = strtotime($value . ($endOfDay ? ' 23:59:59' : ' 00:00:00'));
 	if ($ts === false || $ts <= 0) {
-		return 0;
+		return -1;
 	}
 
 	return (int) $ts;
@@ -216,67 +226,20 @@ $parseIntegerFilter = static function ($rawValue) {
 	return null;
 };
 $auditLineFilter = $parseIntegerFilter($auditSearchLine);
-$currentHttpHost = strtolower((string) preg_replace('/:\d+$/', '', (string) (isset($_SERVER['HTTP_HOST']) ? $_SERVER['HTTP_HOST'] : '')));
-$isAllowedAbsoluteUrlPrefix = static function ($urlPrefix) use ($currentHttpHost) {
-	$urlPrefix = trim((string) $urlPrefix);
-	if ($urlPrefix === '' || $currentHttpHost === '') {
-		return false;
-	}
-	$urlParts = parse_url($urlPrefix);
-	if (!is_array($urlParts)) {
-		return false;
-	}
-	$scheme = strtolower((string) (isset($urlParts['scheme']) ? $urlParts['scheme'] : ''));
-	if ($scheme !== 'http' && $scheme !== 'https') {
-		return false;
-	}
-	$host = strtolower((string) (isset($urlParts['host']) ? $urlParts['host'] : ''));
-
-	return ($host !== '' && $host === $currentHttpHost);
-};
-
-$latestAuditByLine = array();
 $availableAuditTypes = array();
-foreach ($auditRows as $auditRow) {
-	$auditType = trim((string) (isset($auditRow['audit_type']) ? $auditRow['audit_type'] : ''));
-	if ($auditType === 'trigger_event') {
-		continue;
-	}
-	if ($auditType !== '') {
-		$availableAuditTypes[$auditType] = true;
-	}
-	$statementLineId = (int) (isset($auditRow['fk_statement_line']) ? $auditRow['fk_statement_line'] : 0);
-	if ($statementLineId <= 0 || isset($latestAuditByLine[$statementLineId])) {
-		continue;
-	}
-	$latestAuditByLine[$statementLineId] = array(
-		'datec' => (string) (isset($auditRow['datec']) ? $auditRow['datec'] : ''),
-		'audit_type' => $auditType,
-		'login' => (string) (isset($auditRow['login']) ? $auditRow['login'] : ''),
-	);
-}
-
 $availableLinkTypes = array();
 $preparedRecentRows = array();
 $lineLinksCache = array();
 $summaryLinesCount = 0;
-$summaryCreditTotal = 0.0;
-$summaryDebitTotal = 0.0;
+$summaryCreditTotal = array();
+$summaryDebitTotal = array();
 $summaryLinkedDocs = 0;
+$historyStatusCounts = array('all'=>0, 'reconciled'=>0, 'review'=>0, 'reversed'=>0);
 
-$recentLineIds = array();
-foreach ($recent as $recentRow) {
-	$recentLineId = (int) (isset($recentRow['rowid']) ? $recentRow['rowid'] : 0);
-	if ($recentLineId > 0) {
-		$recentLineIds[$recentLineId] = $recentLineId;
-	}
-}
-if (!empty($recentLineIds)) {
-	try {
-		$lineLinksCache = $service->getLineLinksBatch(array_values($recentLineIds));
-	} catch (Exception $e) {
-		$lineLinksCache = array();
-	}
+try {
+	$lineLinksCache = $historyReader->links($recent, new KreaBankNativeBankAdapter($db, $user, $langs, $conf->entity));
+} catch (Exception $e) {
+	setEventMessages($e->getMessage(), null, 'errors');
 }
 
 foreach ($recent as $row) {
@@ -285,7 +248,10 @@ foreach ($recent as $row) {
 		continue;
 	}
 
-	$rawLinks = !empty($lineLinksCache[$lineId]) && is_array($lineLinksCache[$lineId]) ? $lineLinksCache[$lineId] : array();
+	$rawLinks = $lineLinksCache[$row['line_source'] . ':' . $lineId] ?? array();
+	$strategy = (string) $row['strategy'];
+	$strategyLabel = kreabankHistoryCodeLabel($strategy, 'strategy', $langs);
+	$availableAuditTypes[$strategy] = true;
 	$preparedLinks = array();
 	$linkTypesForRow = array();
 	foreach ($rawLinks as $link) {
@@ -296,14 +262,7 @@ foreach ($recent as $row) {
 		$docId = (int) (isset($link['fk_doc']) ? $link['fk_doc'] : 0);
 		$docRef = trim((string) (isset($link['doc_ref']) ? $link['doc_ref'] : ''));
 		$urlPrefix = trim((string) (isset($link['url']) ? $link['url'] : ''));
-		$docUrl = '';
-		if ($urlPrefix !== '' && $docId > 0) {
-			if (preg_match('/^https?\:\/\//i', $urlPrefix) && $isAllowedAbsoluteUrlPrefix($urlPrefix)) {
-				$docUrl = $urlPrefix . $docId;
-			} elseif (!preg_match('/^https?\:\/\//i', $urlPrefix)) {
-				$docUrl = dol_buildpath($urlPrefix . $docId, 1);
-			}
-		}
+		$docUrl = kreabankHistoryDocumentUrl($urlPrefix, $docId, (string) ($_SERVER['HTTP_HOST'] ?? ''));
 		if ($docType !== '') {
 			$availableLinkTypes[$docType] = true;
 			$linkTypesForRow[$docType] = true;
@@ -312,10 +271,13 @@ foreach ($recent as $row) {
 			'doc_type' => $docType,
 			'fk_doc' => $docId,
 			'doc_ref' => $docRef,
+			'doc_type_label' => kreabankHistoryCodeLabel($docType, 'document', $langs),
+			'doc_ref_label' => kreabankHistoryReferenceLabel($docRef, $docId, $langs),
 			'doc_url' => $docUrl,
+			'native_bank_line_id' => (int) ($link['native_bank_line_id'] ?? 0),
 		);
 	}
-	$auditInfo = isset($latestAuditByLine[$lineId]) ? $latestAuditByLine[$lineId] : array();
+	$auditInfo = $row['history_audit'] ?? array();
 	$eventDateRaw = !empty($auditInfo['datec']) ? (string) $auditInfo['datec'] : (string) (isset($row['date_validate']) ? $row['date_validate'] : '');
 	$eventTs = strtotime($eventDateRaw);
 	if ($eventTs === false || $eventTs <= 0) {
@@ -323,19 +285,24 @@ foreach ($recent as $row) {
 		$eventTs = strtotime($eventDateRaw);
 	}
 
+	$displayStatus = !empty($row['needs_review']) ? 'review' : (!empty($row['is_reversed']) ? 'reversed' : 'reconciled');
+	if (!kreabankHistoryAmountMatches((string) $row['amount'], $historyAmount)) { continue; }
 	$amount = (float) (isset($row['amount']) ? $row['amount'] : 0.0);
 	$descriptionRaw = (string) (isset($row['description']) ? $row['description'] : '');
-	$normalizedDescription = kreabankNormalizeText($descriptionRaw);
+	$descriptionLabel = kreabankHistoryNativeLabel($descriptionRaw, $langs);
+	$normalizedDescription = kreabankNormalizeText($descriptionRaw . ' ' . $descriptionLabel);
+	if ($historyAuditType !== 'all' && $historyAuditType !== $strategy) { continue; }
 	if ($historyDirection === 'debit' && !($amount < -0.00001)) {
 		continue;
 	}
 	if ($historyDirection === 'credit' && !($amount > 0.00001)) {
 		continue;
 	}
-	if ($filterDateFromTs > 0 && $eventTs > 0 && $eventTs < $filterDateFromTs) {
+	if ($filterDateFromTs < 0 || $filterDateToTs < 0) { continue; }
+	if ($filterDateFromTs > 0 && ($eventTs <= 0 || $eventTs < $filterDateFromTs)) {
 		continue;
 	}
-	if ($filterDateToTs > 0 && $eventTs > 0 && $eventTs > $filterDateToTs) {
+	if ($filterDateToTs > 0 && ($eventTs <= 0 || $eventTs > $filterDateToTs)) {
 		continue;
 	}
 	if ($historyLinkType !== 'all' && empty($linkTypesForRow[$historyLinkType])) {
@@ -347,17 +314,23 @@ foreach ($recent as $row) {
 
 	$rowSearchParts = array(
 		$descriptionRaw,
+		$descriptionLabel,
+		$strategy,
+		$strategyLabel,
 		(string) $eventDateRaw,
 		(string) $amount,
 		kreabankPrice($amount),
 		(string) (isset($row['currency']) ? $row['currency'] : ''),
 		(string) (!empty($auditInfo['audit_type']) ? $auditInfo['audit_type'] : ''),
+		kreabankHistoryCodeLabel($auditInfo['audit_type'] ?? '', 'action', $langs),
 		(string) (!empty($auditInfo['login']) ? $auditInfo['login'] : ''),
 		(string) $lineId,
 	);
 	foreach ($preparedLinks as $preparedLink) {
 		$rowSearchParts[] = (string) $preparedLink['doc_type'];
 		$rowSearchParts[] = (string) $preparedLink['doc_ref'];
+		$rowSearchParts[] = (string) $preparedLink['doc_type_label'];
+		$rowSearchParts[] = (string) $preparedLink['doc_ref_label'];
 		$rowSearchParts[] = (string) $preparedLink['fk_doc'];
 		$rowSearchParts[] = (string) $preparedLink['doc_url'];
 	}
@@ -365,6 +338,9 @@ foreach ($recent as $row) {
 	if ($normalizedSearch !== '' && strpos($rowSearchBlob, $normalizedSearch) === false) {
 		continue;
 	}
+	$historyStatusCounts['all']++;
+	$historyStatusCounts[$displayStatus]++;
+	if ($historyStatus !== 'all' && $historyStatus !== $displayStatus) { continue; }
 
 	$preparedRecentRows[] = array(
 		'row' => $row,
@@ -374,21 +350,24 @@ foreach ($recent as $row) {
 		'event_date' => $eventDateRaw,
 		'event_audit_type' => (string) (!empty($auditInfo['audit_type']) ? $auditInfo['audit_type'] : ''),
 		'event_login' => (string) (!empty($auditInfo['login']) ? $auditInfo['login'] : ''),
+		'strategy_label' => $strategyLabel,
+		'description_label' => $descriptionLabel,
 		'links' => $preparedLinks,
 	);
 
 	$summaryLinesCount++;
 	$summaryLinkedDocs += count($preparedLinks);
 	if ($amount > 0) {
-		$summaryCreditTotal += $amount;
+		$summaryCreditTotal[$row['currency']][] = (string) $row['amount'];
 	} elseif ($amount < 0) {
-		$summaryDebitTotal += abs($amount);
+		$summaryDebitTotal[$row['currency']][] = ltrim((string) $row['amount'], '-');
 	}
 }
 
 $preparedRecentRows = kreabankListOrderRows($preparedRecentRows, $historySort, static function ($item, $field) {
-	if ($field === 'links') { return implode(' ', array_column($item['links'], 'doc_ref')); }
-	if ($field === 'status') { return (int) ($item['row']['is_reversed'] ?? 0); }
+	if ($field === 'links') { return implode(' ', array_map(static function ($link) { return $link['doc_type_label'] . ' ' . $link['doc_ref_label']; }, $item['links'])); }
+	if ($field === 'strategy') { return $item['strategy_label']; }
+	if ($field === 'description') { return $item['description_label']; }
 	return $item[$field] ?? $item['row'][$field] ?? '';
 });
 $historyTotalRecords = count($preparedRecentRows);
@@ -405,20 +384,13 @@ if ($limit > 0 && ($offset + $historyCurrentPageCount) < $historyTotalRecords) {
 }
 
 $availableLinkTypeOptions = array_keys($availableLinkTypes);
-sort($availableLinkTypeOptions);
 $availableAuditTypeOptions = array_keys($availableAuditTypes);
-sort($availableAuditTypeOptions);
-$auditTypeToLangKey = static function ($auditType) {
-	$auditType = trim((string) $auditType);
-	if ($auditType === '') {
-		return '';
-	}
-	$normalized = str_replace(array('-', '_'), ' ', strtolower($auditType));
-	$normalized = ucwords($normalized);
-	$normalized = str_replace(' ', '', $normalized);
-
-	return 'KreaBankAudit' . $normalized;
-};
+foreach (array('document'=>&$availableLinkTypeOptions,'strategy'=>&$availableAuditTypeOptions) as $kind=>&$options) {
+	usort($options, static function ($left, $right) use ($kind, $langs) {
+		return strnatcasecmp(kreabankHistoryCodeLabel($left,$kind,$langs),kreabankHistoryCodeLabel($right,$kind,$langs)) ?: strcmp($left,$right);
+	});
+}
+unset($options);
 
 $summarizeAuditPayload = static function ($audit) use ($langs) {
 	$payloadRaw = (string) (isset($audit['payload_json']) ? $audit['payload_json'] : '');
@@ -431,10 +403,10 @@ $summarizeAuditPayload = static function ($audit) use ($langs) {
 
 	$parts = array();
 	if (!empty($payload['strategy'])) {
-		$parts[] = $langs->trans('Type') . ': ' . kreabankTypeLabel((string) $payload['strategy']);
+		$parts[] = kreabankWorklistTranslate($langs,'Type') . ': ' . kreabankHistoryCodeLabel($payload['strategy'],'strategy',$langs);
 	}
 	if (isset($payload['confidence_score'])) {
-		$parts[] = 'Score: ' . ((int) $payload['confidence_score']);
+		$parts[] = kreabankWorklistTranslate($langs,'KreaBankHistoryScore') . ': ' . ((int) $payload['confidence_score']);
 	}
 	if (!empty($payload['links']) && is_array($payload['links'])) {
 		$linkCount = 0;
@@ -452,18 +424,18 @@ $summarizeAuditPayload = static function ($audit) use ($langs) {
 			}
 		}
 		if ($linkCount > 0) {
-			$parts[] = $langs->trans('KreaBankHistoryLinksCount', (string) $linkCount);
-			$parts[] = $langs->trans('KreaBankAllocate') . ': ' . kreabankPrice($allocated);
+			$parts[] = method_exists($langs,'transnoentities') ? $langs->transnoentities('KreaBankHistoryLinksCount',(string) $linkCount) : $langs->trans('KreaBankHistoryLinksCount',(string) $linkCount);
+			$parts[] = kreabankWorklistTranslate($langs,'KreaBankAllocate') . ': ' . kreabankPrice($allocated);
 		}
 		if (!empty($linkTypes)) {
-			$parts[] = implode(', ', array_map('kreabankTypeLabel', array_keys($linkTypes)));
+			$parts[] = implode(', ', array_map(static function ($type) use ($langs) { return kreabankHistoryCodeLabel($type,'document',$langs); },array_keys($linkTypes)));
 		}
 	}
 	if (!empty($payload['reason'])) {
-		$parts[] = $langs->trans('KreaBankReason') . ': ' . (string) $payload['reason'];
+		$parts[] = kreabankWorklistTranslate($langs,'KreaBankReason') . ': ' . (string) $payload['reason'];
 	}
 	if (!empty($payload['quick_entry_id'])) {
-		$parts[] = $langs->trans('KreaBankTypeQuickEntry') . ' #' . ((int) $payload['quick_entry_id']);
+		$parts[] = kreabankWorklistTranslate($langs,'KreaBankHistoryActionQuickEntry') . ' #' . ((int) $payload['quick_entry_id']);
 	}
 
 	$summary = !empty($parts) ? implode(' | ', $parts) : '-';
@@ -479,24 +451,17 @@ foreach ($auditRows as $auditRow) {
 	if ($auditType === 'trigger_event') {
 		continue;
 	}
-	if ($historyAuditType !== 'all' && $auditType !== $historyAuditType) {
-		continue;
-	}
-	if ($normalizedAuditActionSearch !== '' && strpos(kreabankNormalizeText($auditType), $normalizedAuditActionSearch) === false) {
+	$actionLabel = kreabankHistoryCodeLabel($auditType,'action',$langs);
+	if ($normalizedAuditActionSearch !== '' && strpos(kreabankNormalizeText($auditType . ' ' . $actionLabel), $normalizedAuditActionSearch) === false) {
 		continue;
 	}
 	$auditDateRaw = (string) (isset($auditRow['datec']) ? $auditRow['datec'] : '');
 	$auditTs = strtotime($auditDateRaw);
-	if ($filterDateFromTs > 0 && $auditTs > 0 && $auditTs < $filterDateFromTs) {
+	if ($auditFilterDateFromTs < 0 || $auditFilterDateToTs < 0) { continue; }
+	if ($auditFilterDateFromTs > 0 && ($auditTs <= 0 || $auditTs < $auditFilterDateFromTs)) {
 		continue;
 	}
-	if ($filterDateToTs > 0 && $auditTs > 0 && $auditTs > $filterDateToTs) {
-		continue;
-	}
-	if ($auditFilterDateFromTs > 0 && $auditTs > 0 && $auditTs < $auditFilterDateFromTs) {
-		continue;
-	}
-	if ($auditFilterDateToTs > 0 && $auditTs > 0 && $auditTs > $auditFilterDateToTs) {
+	if ($auditFilterDateToTs > 0 && ($auditTs <= 0 || $auditTs > $auditFilterDateToTs)) {
 		continue;
 	}
 	$auditLogin = (string) (isset($auditRow['login']) ? $auditRow['login'] : '');
@@ -536,17 +501,18 @@ foreach ($auditRows as $auditRow) {
 
 	$summary = $summarizeAuditPayload($auditRow);
 	if ($normalizedAuditSummarySearch !== '') {
-		$auditSummarySearchBlob = kreabankNormalizeText((string) $summary['summary']);
+		$auditSummarySearchBlob = kreabankNormalizeText((string) $summary['summary'] . ' ' . (string) ($auditRow['payload_json'] ?? ''));
 		if (strpos($auditSummarySearchBlob, $normalizedAuditSummarySearch) === false) {
 			continue;
 		}
 	}
 	$auditSearchBlob = kreabankNormalizeText(
 		(string) (isset($auditRow['audit_type']) ? $auditRow['audit_type'] : '') . ' ' .
+			$actionLabel . ' ' .
 			(string) (isset($auditRow['login']) ? $auditRow['login'] : '') . ' ' .
 			(string) (isset($summary['summary']) ? $summary['summary'] : '') . ' ' .
 			(string) (isset($auditRow['fk_statement_line']) ? $auditRow['fk_statement_line'] : 0) . ' ' .
-			(string) (isset($auditRow['datec']) ? $auditRow['datec'] : '')
+			(string) (isset($auditRow['datec']) ? $auditRow['datec'] : '') . ' ' . (string) ($auditRow['payload_json'] ?? '')
 	);
 	if ($normalizedSearch !== '' && strpos($auditSearchBlob, $normalizedSearch) === false) {
 		continue;
@@ -555,9 +521,11 @@ foreach ($auditRows as $auditRow) {
 	$preparedAuditRows[] = array(
 		'audit' => $auditRow,
 		'summary' => $summary,
+		'action_label' => $actionLabel,
 	);
 }
 $preparedAuditRows = kreabankListOrderRows($preparedAuditRows, $auditSort, static function ($item, $field) {
+	if ($field === 'audit_type') { return $item['action_label']; }
 	return $field === 'summary' ? $item['summary']['summary'] : ($item['audit'][$field] ?? '');
 });
 $auditTotalRecords = count($preparedAuditRows);
@@ -665,32 +633,67 @@ $auditParam .= '&audit_nav=1';
 $auditParam .= '&history_page=' . $page;
 $auditParam .= '&audit_page=' . $auditPage;
 
+foreach (array('hist_amount'=>$historyAmount,'hist_status'=>$historyStatus) as $key=>$value) {
+	if ($value !== '' && $value !== 'all') { $historyParam .= '&' . $key . '=' . rawurlencode($value); $auditParam .= '&' . $key . '=' . rawurlencode($value); }
+}
 $sortParams = '&sortfield=' . $historySort['field'] . '&sortorder=' . $historySort['order'] . '&audit_sortfield=' . $auditSort['field'] . '&audit_sortorder=' . $auditSort['order'];
 $historyParam .= $sortParams;
 $auditParam .= $sortParams;
+parse_str(ltrim($historyParam, '&'), $historyHeaderParams);
+parse_str(ltrim($auditParam, '&'), $auditHeaderParams);
 llxHeader('', $langs->trans('KreaBankHistory'), '', '', 0, 0, '', '', '', 'mod-kreabank page-history bodyforlist');
 
 kreabankPrintWorkspaceNavigation('history', $navigationAccount);
-print load_fiche_titre($langs->trans('KreaBankHistory'), '', 'title_setup');
+$form = new Form($db);
 
 print '<style>';
-print '.krea-history-search-tool{display:flex;gap:8px;align-items:flex-end;flex-wrap:wrap;background:#f8f9fb;border:1px solid #e2e4e8;border-radius:6px;padding:10px;margin:8px 0 12px 0}';
 print '.krea-history-kpi{display:grid;grid-template-columns:repeat(4,minmax(140px,1fr));gap:8px;margin:0 0 12px 0}';
 print '.krea-history-kpi .item{background:#fff;border:1px solid #ddd;border-radius:6px;padding:10px}';
 print '.krea-history-kpi .item .label{font-size:11px;color:#666;text-transform:uppercase;letter-spacing:.4px}';
 print '.krea-history-kpi .item .value{font-size:20px;font-weight:700;line-height:1.1;margin-top:3px}';
 print '.krea-history-link{display:inline-block;margin:2px 4px 2px 0;padding:2px 6px;border-radius:4px;background:#eef6ff;border:1px solid #d2e5ff;font-size:11px}';
+print '.krea-history-filter-stack{display:flex;flex-direction:column;gap:4px}';
 print '.krea-history-row-top td{vertical-align:top!important}';
-print '.krea-history-salary-group{margin:0 0 10px 0;padding:7px 10px;border:1px dashed #d9dee6;border-radius:4px;background:#fbfcfe}';
-print '.krea-history-salary-group:last-child{margin-bottom:0}';
+print '.krea-history-component{display:flex;align-items:baseline;justify-content:space-between;flex-wrap:wrap;gap:2px 12px;padding:5px 0;border-bottom:1px solid #e4e4e4}';
+print '.krea-history-component:first-child{padding-top:0}.krea-history-component:last-child{padding-bottom:0;border-bottom:0}';
+print '.krea-history-component-documents{flex:1 1 180px;min-width:0;overflow-wrap:anywhere}.krea-history-document{display:inline-block;margin-right:8px}';
+print '.krea-history-component-bank{flex:0 1 auto;overflow-wrap:anywhere}';
 print '.krea-history-sub{color:#666;font-size:12px}';
 print '.krea-history-pre{max-height:160px;overflow:auto;font-size:11px;line-height:1.35;background:#f7f7f7;border:1px solid #e4e4e4;padding:6px;border-radius:4px;white-space:pre-wrap;word-break:break-word}';
-print '.krea-history-action-btn{font-size:11px!important;padding:3px 8px!important;line-height:1.25;display:inline-block;text-transform:uppercase}';
+print '.krea-history-row-top .button.krea-history-action-btn{box-sizing:border-box;display:inline-flex!important;align-items:center;justify-content:center;vertical-align:middle;width:112px;height:28px;margin:0!important;padding:3px 8px!important;border:1px solid #4b4b4b;border-radius:3px;background:#4b4b4b;color:#fff!important;font-family:inherit;font-size:11px!important;font-weight:600;line-height:1!important;text-align:center;text-decoration:none;text-transform:uppercase;appearance:none;cursor:pointer}';
+print '.krea-history-row-top .button.krea-history-action-btn:hover{background:#353535;border-color:#353535}';
+print '.krea-history-row-top .button.krea-history-action-btn.krea-history-undo{background:#9a4b16;border-color:#9a4b16}';
+print '.krea-history-row-top .button.krea-history-action-btn.krea-history-undo:hover{background:#7b3c12;border-color:#7b3c12}';
+print '.krea-history-row-top .button.krea-history-action-btn:focus-visible{outline:2px solid #1769aa;outline-offset:2px}';
+print '.krea-history-row-top .krea-history-reason{box-sizing:border-box;width:112px;height:28px;max-width:112px;min-height:0;margin:4px 0 0;padding:3px 8px;font-family:inherit;font-size:11px;line-height:1}';
 print '@media (max-width: 1100px){.krea-history-kpi{grid-template-columns:repeat(2,minmax(140px,1fr))}}';
 print '@media (max-width: 700px){.krea-history-kpi{grid-template-columns:1fr}}';
 print '</style>';
 
-print '<h3 style="margin-top:0">' . $langs->trans('KreaBankHistory') . '</h3>';
+
+$renderCurrencyTotals = static function ($totals) use ($conf) {
+	if (!$totals) { $totals = array($conf->currency => array('0')); }
+	ksort($totals); $parts = array();
+	foreach ($totals as $currency => $total) { $parts[] = kreabankPrice(KreaBankPaymentBatchDecimal::sum($total)) . ' ' . dol_escape_htmltag($currency); }
+	return implode('<br>', $parts);
+};
+print '<details class="kb-help"><summary>' . $langs->trans('Summary') . '</summary><div class="krea-history-kpi">';
+print '<div class="item"><div class="label">' . $langs->trans('KreaBankHistorySummaryLines') . '</div><div class="value">' . ((int) $summaryLinesCount) . '</div></div>';
+print '<div class="item"><div class="label">' . $langs->trans('KreaBankHistorySummaryCredits') . '</div><div class="value">' . $renderCurrencyTotals($summaryCreditTotal) . '</div></div>';
+print '<div class="item"><div class="label">' . $langs->trans('KreaBankHistorySummaryDebits') . '</div><div class="value">' . $renderCurrencyTotals($summaryDebitTotal) . '</div></div>';
+print '<div class="item"><div class="label">' . $langs->trans('KreaBankHistorySummaryLinks') . '</div><div class="value">' . ((int) $summaryLinkedDocs) . '</div></div>';
+print '</div></details>';
+
+print '<div class="div-table-responsive"><nav class="kb-view-switch kb-history-status-tabs" aria-label="' . dol_escape_htmltag($langs->trans('KreaBankStatus')) . '">';
+foreach (array('all'=>'All','reconciled'=>'KreaBankStatusReconciled','review'=>'KreaBankLinkNeedsReview','reversed'=>'KreaBankReversed') as $status => $label) {
+	if (in_array($status, array('review','reversed'), true) && !$historyStatusCounts[$status] && $historyStatus !== $status) { continue; }
+	$tabParams = array_merge($historyHeaderParams, array('hist_status'=>$status, 'page'=>0, 'history_page'=>0));
+	print '<a href="' . dol_escape_htmltag($_SERVER['PHP_SELF'] . '?' . http_build_query($tabParams, '', '&', PHP_QUERY_RFC3986)) . '"'
+		. ($historyStatus === $status ? ' class="active" aria-current="page"' : '') . '>' . dol_escape_htmltag($langs->trans($label))
+		. ' <span class="opacitymedium">(' . $historyStatusCounts[$status] . ')</span></a>';
+}
+print '</nav></div>';
+
 print '<form method="GET" id="kreaHistoryFilterForm" action="' . dol_escape_htmltag($_SERVER['PHP_SELF']) . '">';
 print kreabankNavigationHiddenFields($navigationAccountId);
 foreach (array('sortfield' => $historySort['field'], 'sortorder' => $historySort['order'], 'audit_sortfield' => $auditSort['field'], 'audit_sortorder' => $auditSort['order']) as $key => $value) {
@@ -698,58 +701,21 @@ foreach (array('sortfield' => $historySort['field'], 'sortorder' => $historySort
 }
 print '<input type="hidden" name="mainmenu" value="bank">';
 print '<input type="hidden" name="leftmenu" value="kreabank_history">';
-print '<input type="hidden" name="page" value="0">';
-print '<input type="hidden" name="history_page" value="0">';
-print '<input type="hidden" name="audit_page" value="0">';
-print '<input type="hidden" name="limit" value="' . ((int) $limit) . '">';
-print '<input type="hidden" name="audit_search_when_from" value="' . dol_escape_htmltag($auditSearchWhenFrom) . '">';
-print '<input type="hidden" name="audit_search_when_to" value="' . dol_escape_htmltag($auditSearchWhenTo) . '">';
-print '<input type="hidden" name="audit_search_action" value="' . dol_escape_htmltag($auditSearchAction) . '">';
-print '<input type="hidden" name="audit_search_user" value="' . dol_escape_htmltag($auditSearchUser) . '">';
-print '<input type="hidden" name="audit_search_line" value="' . dol_escape_htmltag($auditSearchLine) . '">';
-print '<input type="hidden" name="audit_search_summary" value="' . dol_escape_htmltag($auditSearchSummary) . '">';
-print '</form>';
-
-print '<div class="krea-history-kpi">';
-print '<div class="item"><div class="label">' . $langs->trans('KreaBankHistorySummaryLines') . '</div><div class="value">' . ((int) $summaryLinesCount) . '</div></div>';
-print '<div class="item"><div class="label">' . $langs->trans('KreaBankHistorySummaryCredits') . '</div><div class="value">' . kreabankPrice($summaryCreditTotal) . '</div></div>';
-print '<div class="item"><div class="label">' . $langs->trans('KreaBankHistorySummaryDebits') . '</div><div class="value">' . kreabankPrice($summaryDebitTotal) . '</div></div>';
-print '<div class="item"><div class="label">' . $langs->trans('KreaBankHistorySummaryLinks') . '</div><div class="value">' . ((int) $summaryLinkedDocs) . '</div></div>';
-print '</div>';
-
-print '<div class="krea-history-search-tool">';
-print '<div><label class="krea-history-sub">' . $langs->trans('Search') . '</label><br>';
-print '<input type="text" name="hist_search" class="flat" style="min-width:600px;max-width:100%" value="' . dol_escape_htmltag($historySearch) . '" placeholder="' . dol_escape_htmltag($langs->trans('KreaBankHistorySearchPlaceholder')) . '" form="kreaHistoryFilterForm"></div>';
-print '<div class="nowraponall"><button type="submit" class="liste_titre button_search reposition" name="button_search_x" value="x" form="kreaHistoryFilterForm"><span class="fas fa-search"></span></button><button type="submit" class="liste_titre button_removefilter reposition" name="button_removefilter_x" value="x" form="kreaHistoryFilterForm"><span class="fas fa-times"></span></button></div>';
-print '</div>';
-
-print '<form method="GET" id="kreaHistoryPagerForm" action="' . dol_escape_htmltag($_SERVER['PHP_SELF']) . '">';
-print kreabankNavigationHiddenFields($navigationAccountId);
-foreach (array('sortfield' => $historySort['field'], 'sortorder' => $historySort['order'], 'audit_sortfield' => $auditSort['field'], 'audit_sortorder' => $auditSort['order']) as $key => $value) {
-	print '<input type="hidden" name="' . $key . '" value="' . dol_escape_htmltag($value) . '">';
-}
-print '<input type="hidden" name="mainmenu" value="bank">';
-print '<input type="hidden" name="leftmenu" value="kreabank_history">';
+print '<input type="hidden" name="hist_status" value="' . dol_escape_htmltag($historyStatus) . '">';
 print '<input type="hidden" name="history_page" value="' . ((int) $page) . '">';
 print '<input type="hidden" name="audit_page" value="' . ((int) $auditPage) . '">';
-print '<input type="hidden" name="hist_search" value="' . dol_escape_htmltag($historySearch) . '">';
-print '<input type="hidden" name="hist_description" value="' . dol_escape_htmltag($historyDescription) . '">';
-print '<input type="hidden" name="hist_date_from" value="' . dol_escape_htmltag($historyDateFrom) . '">';
-print '<input type="hidden" name="hist_date_to" value="' . dol_escape_htmltag($historyDateTo) . '">';
-print '<input type="hidden" name="hist_direction" value="' . dol_escape_htmltag($historyDirection) . '">';
-print '<input type="hidden" name="hist_link_type" value="' . dol_escape_htmltag($historyLinkType) . '">';
-print '<input type="hidden" name="hist_audit_type" value="' . dol_escape_htmltag($historyAuditType) . '">';
 print '<input type="hidden" name="audit_search_when_from" value="' . dol_escape_htmltag($auditSearchWhenFrom) . '">';
 print '<input type="hidden" name="audit_search_when_to" value="' . dol_escape_htmltag($auditSearchWhenTo) . '">';
 print '<input type="hidden" name="audit_search_action" value="' . dol_escape_htmltag($auditSearchAction) . '">';
 print '<input type="hidden" name="audit_search_user" value="' . dol_escape_htmltag($auditSearchUser) . '">';
 print '<input type="hidden" name="audit_search_line" value="' . dol_escape_htmltag($auditSearchLine) . '">';
 print '<input type="hidden" name="audit_search_summary" value="' . dol_escape_htmltag($auditSearchSummary) . '">';
-print_barre_liste($langs->trans('KreaBankHistory'), $page, $_SERVER['PHP_SELF'], $historyParam, '', '', '', $historyPagerNum, $historyTotalRecords, 'title_setup', 0, '', '', $limit, 0, 0, 1);
+$globalSearch = '<input type="search" class="flat maxwidth200" id="kreaHistorySearch" name="hist_search" value="' . dol_escape_htmltag($historySearch) . '" aria-label="' . dol_escape_htmltag($langs->trans('KreaBankHistorySearchPlaceholder')) . '" title="' . dol_escape_htmltag($langs->trans('KreaBankHistorySearchPlaceholder')) . '" placeholder="' . dol_escape_htmltag($langs->trans('Search')) . '">';
+print_barre_liste($langs->trans('KreaBankHistory'), $page, $_SERVER['PHP_SELF'], $historyParam, $historySort['field'], $historySort['order'], '', $historyPagerNum, $historyTotalRecords, 'title_setup', 0, $globalSearch, '', $limit, 0, 0, 1);
 print '</form>';
 
-print '<div class="div-table-responsive">';
-print '<table class="tagtable nobottomiftotal liste">';
+print '<div class="div-table-responsive kb-accounts-scroll">';
+print '<table id="kreaHistoryTable" class="tagtable nobottomiftotal liste">';
 print '<tr class="liste_titre_filter">';
 print '<td class="liste_titre">';
 print '<div style="display:flex;gap:4px;flex-direction:column;min-width:130px">';
@@ -758,20 +724,22 @@ print '<input class="flat" type="date" name="hist_date_to" value="' . dol_escape
 print '</div>';
 print '</td>';
 print '<td class="liste_titre">';
-print '<input class="flat minwidth300" type="text" name="hist_description" value="' . dol_escape_htmltag($historyDescription) . '" placeholder="' . dol_escape_htmltag($langs->trans('KreaBankHistoryDescriptionPlaceholder')) . '" title="' . dol_escape_htmltag($langs->trans('KreaBankDescription')) . '" form="kreaHistoryFilterForm">';
+print '<input class="flat minwidth100 maxwidth300" type="text" name="hist_description" value="' . dol_escape_htmltag($historyDescription) . '" placeholder="' . dol_escape_htmltag($langs->trans('KreaBankHistoryDescriptionPlaceholder')) . '" title="' . dol_escape_htmltag($langs->trans('KreaBankDescription')) . '" form="kreaHistoryFilterForm">';
 print '</td>';
-print '<td class="liste_titre right">';
+print '<td class="liste_titre right"><div class="krea-history-filter-stack">';
+print '<input class="flat width100 right" type="search" name="hist_amount" value="' . dol_escape_htmltag($historyAmount) . '" aria-label="' . dol_escape_htmltag($langs->trans('KreaBankAmount')) . '" form="kreaHistoryFilterForm">';
 print '<select name="hist_direction" class="flat" form="kreaHistoryFilterForm">';
 print '<option value="all"' . ($historyDirection === 'all' ? ' selected' : '') . '>' . $langs->trans('KreaBankDirectionAll') . '</option>';
 print '<option value="debit"' . ($historyDirection === 'debit' ? ' selected' : '') . '>' . $langs->trans('KreaBankDirectionDebit') . '</option>';
 print '<option value="credit"' . ($historyDirection === 'credit' ? ' selected' : '') . '>' . $langs->trans('KreaBankDirectionCredit') . '</option>';
 print '</select>';
+print '</div>';
 print '</td>';
 print '<td class="liste_titre">';
 print '<select name="hist_link_type" class="flat" form="kreaHistoryFilterForm">';
 print '<option value="all"' . ($historyLinkType === 'all' ? ' selected' : '') . '>' . $langs->trans('KreaBankLinkTypeAll') . '</option>';
 foreach ($availableLinkTypeOptions as $linkTypeOption) {
-	$linkTypeLabel = kreabankTypeLabel((string) $linkTypeOption);
+	$linkTypeLabel = kreabankHistoryCodeLabel($linkTypeOption,'document',$langs);
 	print '<option value="' . dol_escape_htmltag((string) $linkTypeOption) . '"' . ($historyLinkType === $linkTypeOption ? ' selected' : '') . '>' . dol_escape_htmltag($linkTypeLabel) . '</option>';
 }
 print '</select>';
@@ -780,21 +748,16 @@ print '<td class="liste_titre">';
 print '<select name="hist_audit_type" class="flat" form="kreaHistoryFilterForm">';
 print '<option value="all"' . ($historyAuditType === 'all' ? ' selected' : '') . '>' . $langs->trans('KreaBankDirectionAll') . '</option>';
 foreach ($availableAuditTypeOptions as $auditTypeOption) {
-	$auditTypeLangKey = $auditTypeToLangKey($auditTypeOption);
-	$auditTypeLabel = ($auditTypeLangKey !== '' ? $langs->trans($auditTypeLangKey) : '');
-	if ($auditTypeLabel === '' || $auditTypeLabel === $auditTypeLangKey) {
-		$auditTypeLabel = (string) $auditTypeOption;
-	}
+	$auditTypeLabel = kreabankHistoryCodeLabel($auditTypeOption,'strategy',$langs);
 	print '<option value="' . dol_escape_htmltag((string) $auditTypeOption) . '"' . ($historyAuditType === $auditTypeOption ? ' selected' : '') . '>' . dol_escape_htmltag((string) $auditTypeLabel) . '</option>';
 }
 print '</select>';
 print '</td>';
-print '<td class="liste_titre center">&nbsp;</td>';
-print '<td class="liste_titre center maxwidthsearch"><div class="nowraponall"><button type="submit" class="liste_titre button_search reposition" name="button_search_x" value="x" form="kreaHistoryFilterForm"><span class="fas fa-search"></span></button><button type="submit" class="liste_titre button_removefilter reposition" name="button_removefilter_x" value="x" form="kreaHistoryFilterForm"><span class="fas fa-times"></span></button></div></td>';
+print '<td class="liste_titre center maxwidthsearch">' . kreabankHistoryFilterButtons($form, 'kreaHistoryFilterForm') . '</td>';
 print '</tr>';
 print '<tr class="liste_titre">';
 foreach ($historyColumns as $field => $label) {
-	print kreabankListHeader($langs->trans($label), $field, $historySort, $field === 'amount' ? 'right' : '', array_merge(kreabankListParameters(), array('history_page' => 0, 'audit_page' => $auditPage)));
+	print kreabankHistoryListHeader($langs->trans($label), $field, $historySort, array_merge($historyHeaderParams, array('history_page' => 0, 'audit_page' => $auditPage)), $field === 'amount');
 }
 print '<th scope="col" class="center">' . $langs->trans('Action') . '</th>';
 print '</tr>';
@@ -804,39 +767,36 @@ print '</tr>';
 			return '';
 		}
 		$linkType = trim((string) (isset($link['doc_type']) ? $link['doc_type'] : ''));
-		$linkTypeLabel = ($linkType !== '' ? kreabankTypeLabel($linkType) : $langs->trans('KreaBankDocument'));
+		$linkTypeLabel = $link['doc_type_label'] ?? ($linkType !== '' ? kreabankHistoryCodeLabel($linkType,'document',$langs) : kreabankWorklistTranslate($langs,'KreaBankHistoryDocument'));
 		$linkRef = trim((string) (isset($link['doc_ref']) ? $link['doc_ref'] : ''));
 		$linkDocId = (int) (isset($link['fk_doc']) ? $link['fk_doc'] : 0);
-		if ($linkRef !== '' && in_array(strtolower($linkRef), array('(paiement)', '(payment)', '(variouspayment)', '(various_payment)', '(various payment)'), true)) {
-			$linkRef = '';
-		}
-		$linkText = ($linkRef !== '' ? $linkRef : ('#' . $linkDocId));
+		$linkText = $linkRef !== '' ? ($link['doc_ref_label'] ?? kreabankHistoryReferenceLabel($linkRef,$linkDocId,$langs)) : ('#' . $linkDocId);
 		$linkDocUrl = trim((string) (isset($link['doc_url']) ? $link['doc_url'] : ''));
-		$out = '<div>';
+		$out = '<span class="krea-history-document">';
 		$out .= '<span class="krea-history-link">' . dol_escape_htmltag($linkTypeLabel) . '</span>';
 		if ($linkDocUrl !== '') {
 			$out .= '<a href="' . dol_escape_htmltag($linkDocUrl) . '" target="_blank" rel="noopener">' . dol_escape_htmltag($linkText) . '</a>';
 		} else {
 			$out .= '<span>' . dol_escape_htmltag($linkText) . '</span>';
 		}
-		$out .= '</div>';
+		$out .= '</span>';
 
 		return $out;
 	};
 
 if ($historyTotalRecords === 0) {
-	print '<tr class="oddeven"><td colspan="7"><span class="opacitymedium">' . $langs->trans('None') . '</span></td></tr>';
+	print '<tr class="oddeven"><td colspan="6"><span class="opacitymedium">' . $langs->trans('None') . '</span></td></tr>';
 } else {
 	foreach ($preparedRecentRowsPage as $preparedRow) {
 		$row = $preparedRow['row'];
 		$lineId = (int) $preparedRow['line_id'];
 		$nativeLineId = (int) (isset($row['native_bank_line_id']) ? $row['native_bank_line_id'] : 0);
-		$lineUrl = dol_buildpath('/custom/kreabank/reconcile.php?mainmenu=bank&leftmenu=kreabank_reconcile&account_context=' . $navigationAccountId . '&line_id=' . $lineId, 1);
+		$lineUrl = dol_buildpath('/custom/kreabank/reconciliationlist.php?mainmenu=bank&leftmenu=bank&workspace=1&account_context=' . $navigationAccountId . '&line_source=' . $row['line_source'] . '&line_id=' . $lineId, 1);
 		$nativeLineUrl = ($nativeLineId > 0 ? dol_buildpath('/compta/bank/line.php?rowid=' . $nativeLineId, 1) : '');
 		$eventTs = (int) $preparedRow['event_ts'];
 		$eventLabel = ($eventTs > 0 ? dol_print_date($eventTs, 'dayhour') : dol_escape_htmltag((string) $preparedRow['event_date']));
 
-		$description = trim((string) (isset($row['description']) ? $row['description'] : ''));
+		$description = trim($preparedRow['description_label']);
 		$amount = (float) (isset($preparedRow['amount']) ? $preparedRow['amount'] : 0.0);
 		$currency = (string) (isset($row['currency']) ? $row['currency'] : 'EUR');
 		$links = is_array($preparedRow['links']) ? $preparedRow['links'] : array();
@@ -858,6 +818,11 @@ if ($historyTotalRecords === 0) {
 
 		print '<td>';
 		print '<strong>' . dol_escape_htmltag($description !== '' ? $description : ('#' . $lineId)) . '</strong>';
+		if ($row['needs_review']) {
+			print '<br><span class="badge badge-status3">' . dol_escape_htmltag($langs->trans('KreaBankLinkNeedsReview')) . '</span>';
+		} elseif ($isReversed) {
+			print '<br><span class="badge badge-status7">' . dol_escape_htmltag($langs->trans('KreaBankReversed')) . '</span>';
+		}
 		print '</td>';
 		print '<td class="right nowrap"><strong>' . kreabankPrice($amount) . ' ' . dol_escape_htmltag($currency) . '</strong></td>';
 
@@ -865,99 +830,42 @@ if ($historyTotalRecords === 0) {
 		if (empty($links)) {
 			print '<span class="opacitymedium">' . $langs->trans('KreaBankNoLinks') . '</span>';
 		} else {
-			$containsSalaryPayment = false;
-			foreach ($links as $candidateLink) {
-				if (!is_array($candidateLink)) {
-					continue;
-				}
-				$candidateType = trim((string) (isset($candidateLink['doc_type']) ? $candidateLink['doc_type'] : ''));
-				if ($candidateType === 'payment_salary') {
-					$containsSalaryPayment = true;
-					break;
-				}
-			}
-			if ($containsSalaryPayment) {
-				$salaryGroups = array();
-				$ungroupedLinks = array();
-				$currentGroupIndex = -1;
-				foreach ($links as $link) {
-					if (!is_array($link)) {
-						continue;
-					}
-					$linkType = trim((string) (isset($link['doc_type']) ? $link['doc_type'] : ''));
-					if ($linkType === 'payment_salary') {
-						$salaryGroups[] = array(
-							'payment_salary' => $link,
-							'user' => array(),
-							'bank_line' => array(),
-							'other' => array(),
-						);
-						$currentGroupIndex = (count($salaryGroups) - 1);
-						continue;
-					}
-					if ($currentGroupIndex >= 0 && $linkType === 'user' && empty($salaryGroups[$currentGroupIndex]['user'])) {
-						$salaryGroups[$currentGroupIndex]['user'] = $link;
-						continue;
-					}
-					if ($currentGroupIndex >= 0 && $linkType === 'bank_line' && empty($salaryGroups[$currentGroupIndex]['bank_line'])) {
-						$salaryGroups[$currentGroupIndex]['bank_line'] = $link;
-						continue;
-					}
-					if ($currentGroupIndex >= 0) {
-						$salaryGroups[$currentGroupIndex]['other'][] = $link;
-						continue;
-					}
-					$ungroupedLinks[] = $link;
-				}
-
-				foreach ($salaryGroups as $salaryGroup) {
-					print '<div class="krea-history-salary-group">';
-					print $renderLinkedDocument($salaryGroup['payment_salary']);
-					if (!empty($salaryGroup['user'])) {
-						print $renderLinkedDocument($salaryGroup['user']);
-					}
-					if (!empty($salaryGroup['bank_line'])) {
-						print $renderLinkedDocument($salaryGroup['bank_line']);
-					}
-					if (!empty($salaryGroup['other'])) {
-						foreach ($salaryGroup['other'] as $otherLink) {
-							print $renderLinkedDocument($otherLink);
-						}
-					}
+			foreach (kreabankHistoryLinkComponents($links) as $component) {
+				print '<div class="krea-history-component" data-native-bank-line-id="' . $component['native_bank_line_id'] . '">';
+				if ($component['documents']) {
+					print '<div class="krea-history-component-documents">';
+					foreach ($component['documents'] as $link) { print $renderLinkedDocument($link); }
 					print '</div>';
 				}
-				foreach ($ungroupedLinks as $ungroupedLink) {
-					print $renderLinkedDocument($ungroupedLink);
+				if ($component['bank_entries']) {
+					print '<div class="krea-history-component-bank">';
+					foreach ($component['bank_entries'] as $link) { print $renderLinkedDocument($link); }
+					print '</div>';
 				}
-			} else {
-				foreach ($links as $link) {
-					print $renderLinkedDocument($link);
-				}
+				print '</div>';
 			}
 		}
 		print '</td>';
 
 		print '<td>';
-		print '<span class="badge badge-status4">' . dol_escape_htmltag(kreabankTypeLabel($strategy)) . '</span>';
+		print '<span class="badge badge-status4">' . dol_escape_htmltag($preparedRow['strategy_label']) . '</span>';
 		if ($confidence > 0) {
-			print '<br><span class="krea-history-sub">Score ' . $confidence . '</span>';
+			print '<br><span class="krea-history-sub">' . dol_escape_htmltag(kreabankWorklistTranslate($langs,'KreaBankHistoryScore')) . ' ' . $confidence . '</span>';
 		}
 		print '</td>';
-
-		if ($isReversed) {
-			print '<td><span class="badge badge-status7">' . $langs->trans('KreaBankUndo') . '</span></td>';
-		} else {
-			print '<td><span class="badge badge-status4">' . $langs->trans('KreaBankStatusReconciled') . '</span></td>';
-		}
 
 		print '<td class="center">';
 		if ($nativeLineUrl !== '') {
 			print '<a class="button smallpaddingimp krea-history-action-btn" href="' . $nativeLineUrl . '" target="_blank" rel="noopener">' . $nativeEntryLabel . '</a>';
+		} elseif (!empty($row['group_id'])) {
+			print '<a class="button smallpaddingimp krea-history-action-btn" href="' . dol_buildpath('/custom/kreabank/reconciliationlist.php?search_account=' . $row['bank_account_id'] . '&search_status=all&expand=staged:' . $lineId, 1) . '">' . dol_escape_htmltag(kreabankWorklistTranslate($langs,'KreaBankHistoryReview')) . '</a>';
+		} elseif (!empty($row['opening_reconciled'])) {
+			print '<span class="opacitymedium">' . dol_escape_htmltag($langs->trans('KreaBankOpeningReconciled')) . '</span>';
 		} else {
 			print '<a class="button smallpaddingimp krea-history-action-btn" href="' . $lineUrl . '" target="_blank" rel="noopener">' . $langs->trans('KreaBankReconcile') . '</a>';
 		}
-		if (!$isReversed && $user->hasRight('kreabank', 'reconciliation', 'undo') && $canNativeWrite) {
-			$undoFormId = 'kreaUndoForm' . ((int) $lineId);
+		if (!$isReversed && !$row['needs_review'] && empty($row['opening_reconciled']) && empty($row['group_id']) && $user->hasRight('kreabank', 'reconciliation', 'undo') && $canNativeWrite) {
+			$undoFormId = 'kreaUndoForm' . $row['line_source'] . ((int) $lineId);
 			print '<br><form method="POST" action="' . dol_escape_htmltag($_SERVER['PHP_SELF']) . '" id="' . $undoFormId . '" style="margin:4px 0 0 0">';
 			print kreabankNavigationHiddenFields($navigationAccountId);
 			foreach (array('sortfield' => $historySort['field'], 'sortorder' => $historySort['order'], 'audit_sortfield' => $auditSort['field'], 'audit_sortorder' => $auditSort['order']) as $key => $value) {
@@ -967,11 +875,14 @@ if ($historyTotalRecords === 0) {
 			print '<input type="hidden" name="mainmenu" value="bank">';
 			print '<input type="hidden" name="leftmenu" value="kreabank_history">';
 			print '<input type="hidden" name="action" value="undo">';
+			print '<input type="hidden" name="undo_review" value="' . kreabankHistoryUndoReview($row) . '">';
 			print '<input type="hidden" name="reconciliation_id" value="' . $lineId . '">';
 			print '<input type="hidden" name="history_page" value="' . ((int) $page) . '">';
 			print '<input type="hidden" name="audit_page" value="' . ((int) $auditPage) . '">';
 			print '<input type="hidden" name="hist_search" value="' . dol_escape_htmltag($historySearch) . '">';
 			print '<input type="hidden" name="hist_description" value="' . dol_escape_htmltag($historyDescription) . '">';
+print '<input type="hidden" name="hist_amount" value="' . dol_escape_htmltag($historyAmount) . '">';
+print '<input type="hidden" name="hist_status" value="' . dol_escape_htmltag($historyStatus) . '">';
 			print '<input type="hidden" name="hist_date_from" value="' . dol_escape_htmltag($historyDateFrom) . '">';
 			print '<input type="hidden" name="hist_date_to" value="' . dol_escape_htmltag($historyDateTo) . '">';
 			print '<input type="hidden" name="hist_direction" value="' . dol_escape_htmltag($historyDirection) . '">';
@@ -985,8 +896,8 @@ if ($historyTotalRecords === 0) {
 			print '<input type="hidden" name="audit_search_summary" value="' . dol_escape_htmltag($auditSearchSummary) . '">';
 			print '<input type="hidden" name="limit" value="' . ((int) $limit) . '">';
 			print '<input type="hidden" name="page" value="' . ((int) $page) . '">';
-			print '<a class="button smallpaddingimp krea-history-action-btn" href="#" onclick="document.getElementById(\'' . $undoFormId . '\').submit(); return false;">' . $undoActionLabel . '</a>';
-			print '<br><input type="text" name="reason" class="flat maxwidth100" style="margin-top:4px" placeholder="' . dol_escape_htmltag($langs->trans('KreaBankReason')) . '">';
+			print '<button type="submit" class="button smallpaddingimp krea-history-action-btn krea-history-undo">' . $undoActionLabel . '</button>';
+			print '<br><input type="text" name="reason" class="flat krea-history-reason" placeholder="' . dol_escape_htmltag($langs->trans('KreaBankReason')) . '">';
 			print '</form>';
 		}
 		print '</td>';
@@ -997,29 +908,12 @@ if ($historyTotalRecords === 0) {
 print '</table>';
 print '</div>';
 
+// The audit log is company-wide and has no reliable account namespace for every event.
+if ($navigationAccountId === 0) {
 print '<br><h3>' . $langs->trans('KreaBankAuditLog') . '</h3>';
 print '<form method="GET" id="kreaAuditFilterForm" action="' . dol_escape_htmltag($_SERVER['PHP_SELF']) . '">';
 print kreabankNavigationHiddenFields($navigationAccountId);
-foreach (array('sortfield' => $historySort['field'], 'sortorder' => $historySort['order'], 'audit_sortfield' => $auditSort['field'], 'audit_sortorder' => $auditSort['order']) as $key => $value) {
-	print '<input type="hidden" name="' . $key . '" value="' . dol_escape_htmltag($value) . '">';
-}
-print '<input type="hidden" name="mainmenu" value="bank">';
-print '<input type="hidden" name="leftmenu" value="kreabank_history">';
-print '<input type="hidden" name="audit_nav" value="1">';
-print '<input type="hidden" name="history_page" value="' . ((int) $page) . '">';
-print '<input type="hidden" name="audit_page" value="0">';
-print '<input type="hidden" name="page" value="0">';
-print '<input type="hidden" name="limit" value="' . ((int) $limit) . '">';
-print '<input type="hidden" name="hist_search" value="' . dol_escape_htmltag($historySearch) . '">';
-print '<input type="hidden" name="hist_description" value="' . dol_escape_htmltag($historyDescription) . '">';
-print '<input type="hidden" name="hist_date_from" value="' . dol_escape_htmltag($historyDateFrom) . '">';
-print '<input type="hidden" name="hist_date_to" value="' . dol_escape_htmltag($historyDateTo) . '">';
-print '<input type="hidden" name="hist_direction" value="' . dol_escape_htmltag($historyDirection) . '">';
-print '<input type="hidden" name="hist_link_type" value="' . dol_escape_htmltag($historyLinkType) . '">';
-print '<input type="hidden" name="hist_audit_type" value="' . dol_escape_htmltag($historyAuditType) . '">';
-print '</form>';
-print '<form method="GET" id="kreaAuditPagerForm" action="' . dol_escape_htmltag($_SERVER['PHP_SELF']) . '">';
-print kreabankNavigationHiddenFields($navigationAccountId);
+print '<input type="hidden" name="limit" value="' . (int) $limit . '">';
 foreach (array('sortfield' => $historySort['field'], 'sortorder' => $historySort['order'], 'audit_sortfield' => $auditSort['field'], 'audit_sortorder' => $auditSort['order']) as $key => $value) {
 	print '<input type="hidden" name="' . $key . '" value="' . dol_escape_htmltag($value) . '">';
 }
@@ -1030,6 +924,8 @@ print '<input type="hidden" name="history_page" value="' . ((int) $page) . '">';
 print '<input type="hidden" name="audit_page" value="' . ((int) $auditPage) . '">';
 print '<input type="hidden" name="hist_search" value="' . dol_escape_htmltag($historySearch) . '">';
 print '<input type="hidden" name="hist_description" value="' . dol_escape_htmltag($historyDescription) . '">';
+print '<input type="hidden" name="hist_amount" value="' . dol_escape_htmltag($historyAmount) . '">';
+print '<input type="hidden" name="hist_status" value="' . dol_escape_htmltag($historyStatus) . '">';
 print '<input type="hidden" name="hist_date_from" value="' . dol_escape_htmltag($historyDateFrom) . '">';
 print '<input type="hidden" name="hist_date_to" value="' . dol_escape_htmltag($historyDateTo) . '">';
 print '<input type="hidden" name="hist_direction" value="' . dol_escape_htmltag($historyDirection) . '">';
@@ -1042,35 +938,33 @@ print '<input type="hidden" name="audit_search_user" value="' . dol_escape_htmlt
 print '<input type="hidden" name="audit_search_line" value="' . dol_escape_htmltag($auditSearchLine) . '">';
 print '<input type="hidden" name="audit_search_summary" value="' . dol_escape_htmltag($auditSearchSummary) . '">';
 print '<p class="opacitymedium">' . $langs->trans('KreaBankCompanyAuditHelp') . '</p>';
-print_barre_liste($langs->trans('KreaBankAuditLog'), $auditPage, $_SERVER['PHP_SELF'], $auditParam, '', '', '', $auditPagerNum, $auditTotalRecords, 'title_setup', 0, '', '', $limit, 0, 0, 1);
+print_barre_liste($langs->trans('KreaBankAuditLog'), $auditPage, $_SERVER['PHP_SELF'], $auditParam, '', '', '', $auditPagerNum, $auditTotalRecords, 'title_setup', 0, '', '', $limit, -1, 0, 1);
 print '</form>';
-print '<div class="div-table-responsive">';
-print '<table class="tagtable nobottomiftotal liste">';
+print '<div class="div-table-responsive kb-accounts-scroll">';
+print '<table id="kreaAuditTable" class="tagtable nobottomiftotal liste">';
 print '<tr class="liste_titre_filter">';
 print '<td class="liste_titre"><div style="display:flex;gap:4px;flex-direction:column;min-width:130px"><input class="flat" type="date" name="audit_search_when_from" value="' . dol_escape_htmltag($auditSearchWhenFrom) . '" title="' . dol_escape_htmltag($langs->trans('From')) . '" form="kreaAuditFilterForm"><input class="flat" type="date" name="audit_search_when_to" value="' . dol_escape_htmltag($auditSearchWhenTo) . '" title="' . dol_escape_htmltag($langs->trans('To')) . '" form="kreaAuditFilterForm"></div></td>';
 print '<td class="liste_titre"><input class="flat width100" type="text" name="audit_search_action" value="' . dol_escape_htmltag($auditSearchAction) . '" placeholder="' . dol_escape_htmltag($langs->trans('KreaBankAction')) . '" form="kreaAuditFilterForm"></td>';
 print '<td class="liste_titre"><input class="flat width100" type="text" name="audit_search_user" value="' . dol_escape_htmltag($auditSearchUser) . '" placeholder="' . dol_escape_htmltag($langs->trans('KreaBankUser')) . '" form="kreaAuditFilterForm"></td>';
 print '<td class="liste_titre"><input class="flat width75" type="text" name="audit_search_line" value="' . dol_escape_htmltag($auditSearchLine) . '" placeholder="' . dol_escape_htmltag($langs->trans('KreaBankLine')) . '" form="kreaAuditFilterForm"></td>';
-print '<td class="liste_titre"><div style="display:flex;gap:6px;align-items:center"><input class="flat width100" type="text" name="audit_search_summary" value="' . dol_escape_htmltag($auditSearchSummary) . '" placeholder="' . dol_escape_htmltag($langs->trans('KreaBankAuditPayloadSummary')) . '" form="kreaAuditFilterForm"><div class="nowraponall"><button type="submit" class="liste_titre button_search reposition" name="button_search_x" value="x" form="kreaAuditFilterForm"><span class="fas fa-search"></span></button><button type="submit" class="liste_titre button_removefilter reposition" name="button_removefilter_x" value="x" form="kreaAuditFilterForm"><span class="fas fa-times"></span></button></div></div></td>';
+print '<td class="liste_titre"><input class="flat minwidth100 maxwidth200" type="search" name="audit_search_summary" value="' . dol_escape_htmltag($auditSearchSummary) . '" aria-label="' . dol_escape_htmltag($langs->trans('KreaBankAuditPayloadSummary')) . '" form="kreaAuditFilterForm"></td>';
+print '<td class="liste_titre center maxwidthsearch">' . kreabankHistoryFilterButtons($form, 'kreaAuditFilterForm') . '</td>';
 print '</tr>';
 print '<tr class="liste_titre">';
 foreach ($auditColumns as $field => $label) {
-	print kreabankListHeader($langs->trans($label), $field, $auditSort, '', array_merge(kreabankListParameters(), array('history_page' => $page, 'audit_page' => 0)));
+	print kreabankHistoryListHeader($langs->trans($label), $field, $auditSort, array_merge($auditHeaderParams, array('history_page' => $page, 'audit_page' => 0)));
 }
+print '<th></th>';
 print '</tr>';
 
 if ($auditTotalRecords === 0) {
-	print '<tr class="oddeven"><td colspan="5"><span class="opacitymedium">' . $langs->trans('None') . '</span></td></tr>';
+	print '<tr class="oddeven"><td colspan="6"><span class="opacitymedium">' . $langs->trans('None') . '</span></td></tr>';
 } else {
 	foreach ($preparedAuditRowsPage as $preparedAuditRow) {
 		$audit = $preparedAuditRow['audit'];
 		$summary = $preparedAuditRow['summary'];
 		$statementLineId = (int) (isset($audit['fk_statement_line']) ? $audit['fk_statement_line'] : 0);
-		$actionKey = $auditTypeToLangKey((string) (isset($audit['audit_type']) ? $audit['audit_type'] : ''));
-		$actionLabel = ($actionKey !== '' ? $langs->trans($actionKey) : '');
-		if ($actionLabel === '' || $actionLabel === $actionKey) {
-			$actionLabel = (string) (isset($audit['audit_type']) ? $audit['audit_type'] : '');
-		}
+		$actionLabel = $preparedAuditRow['action_label'];
 		$auditDateRaw = (string) (isset($audit['datec']) ? $audit['datec'] : '');
 		$auditDateTs = ($auditDateRaw !== '' ? strtotime($auditDateRaw) : false);
 		$auditDateLabel = ($auditDateTs !== false && $auditDateTs > 0) ? dol_print_date($auditDateTs, 'dayhour') : '<span class="opacitymedium">-</span>';
@@ -1080,12 +974,14 @@ if ($auditTotalRecords === 0) {
 		print '<td>' . dol_escape_htmltag((string) $actionLabel) . '</td>';
 		print '<td>' . dol_escape_htmltag((string) $audit['login']) . '</td>';
 		print '<td>' . ($statementLineId > 0 ? '#' . $statementLineId : '<span class="opacitymedium">-</span>') . '</td>';
-		print '<td>' . dol_escape_htmltag((string) $summary['summary']) . '</td>';
+		print '<td>' . dol_escape_htmltag((string) $summary['summary']) . '</td><td></td>';
 		print '</tr>';
 	}
 }
 print '</table>';
 print '</div>';
+
+}
 
 print dol_get_fiche_end();
 llxFooter();

@@ -36,4 +36,6 @@ $user->allowed = array();
 checkMenuPermission(false);
 $user->allowed = array('kreabank.reconciliation.read');
 checkMenuPermission(false);
+$worklists = array_values(array_filter($module->menu, static function ($item) { return $item['leftmenu'] === 'kreabank_worklist'; }));
+if ($worklists) { throw new RuntimeException('The reconciliation list must not have a sidebar shortcut'); }
 print "OK: $checks native menu authorization checks\n";

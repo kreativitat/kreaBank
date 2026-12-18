@@ -35,7 +35,9 @@ function kreabankPaymentAccountReviewHtml($review, $langs)
 		. $langs->trans('KreaBankAccountReviewRecordedAccount') . '</th><th scope="col">' . $langs->trans('KreaBankDocument')
 		. '</th><th scope="col">' . $langs->trans('KreaBankDate') . '</th><th scope="col">' . $langs->trans('KreaBankAction') . '</th></tr>';
 	foreach ($review['candidates'] as $candidate) {
-		$paymentPath = $candidate['payment_type'] === 'payment_tax' ? '/compta/payment_sc/card.php?id=' : ($candidate['payment_type'] === 'payment_supplier' ? '/fourn/paiement/card.php?id=' : '/compta/paiement/card.php?id=');
+		$paymentPaths = array('payment_tax'=>'/compta/payment_sc/card.php?id=', 'payment_salary'=>'/salaries/payment_salary/card.php?id=',
+			'payment_supplier'=>'/fourn/paiement/card.php?id=', 'payment'=>'/compta/paiement/card.php?id=');
+		$paymentPath = $paymentPaths[$candidate['payment_type']] ?? '/compta/paiement/card.php?id=';
 		$html .= '<tr class="oddeven"><td>' . dol_escape_htmltag(trim($candidate['account_ref'] . ' — ' . $candidate['account_label']))
 			. '</td><td><a href="' . dol_escape_htmltag(dol_buildpath($paymentPath . (int) $candidate['payment_id'], 1)) . '">'
 			. dol_escape_htmltag($candidate['payment_ref']) . '</a><br>' . dol_escape_htmltag($candidate['reference'])
@@ -46,7 +48,7 @@ function kreabankPaymentAccountReviewHtml($review, $langs)
 	}
 	$html .= '</table></div>';
 	if ($review['truncated']) { $html .= '<p>' . $langs->trans('KreaBankAccountReviewTruncated') . '</p>'; }
-	$html .= '<p><a href="' . dol_escape_htmltag(dol_buildpath('/custom/kreabank/reconcile.php?line_id=' . (int) $line['rowid']
+	$html .= '<p><a href="' . dol_escape_htmltag(dol_buildpath('/custom/kreabank/reconciliationlist.php?mainmenu=bank&leftmenu=bank&workspace=1&line_id=' . (int) $line['rowid']
 		. '&account_context=' . (int) $line['bank_account_id'], 1)) . '">' . $langs->trans('KreaBankReconcile') . '</a></p></div>';
 	return $html;
 }
@@ -106,8 +108,14 @@ function kreabankAdminPrepareHead()
 	$head[$h][1] = $langs->trans('Settings');
 	$head[$h][2] = 'settings';
 	$h++;
+	$head[$h] = array(dol_buildpath('/custom/kreabank/admin/opening.php', 1), $langs->trans('KreaBankOpeningTitle'), 'opening');
+	$h++;
 
 	$head[$h] = array(dol_buildpath('/custom/kreabank/admin/pairs.php', 1), $langs->trans('KreaBankAccountPairs'), 'pairs');
+	$h++;
+	$head[$h] = array(dol_buildpath('/custom/kreabank/admin/uber.php', 1), $langs->trans('KreaBankUberSettlements'), 'uber');
+	$h++;
+	$head[$h] = array(dol_buildpath('/custom/kreabank/admin/rules.php', 1), $langs->trans('KreaBankRules'), 'rules');
 	$h++;
 
 	$head[$h] = array(dol_buildpath('/custom/kreabank/admin/automation.php', 1), $langs->trans('KreaBankAutomation'), 'automation');
@@ -145,14 +153,14 @@ function kreabankPrepareHead($accountId = 0)
 	$langs->load('kreabank@kreabank');
 	$head = array();
 	if ($user->hasRight('kreabank', 'reconciliation', 'read') && $user->hasRight('banque', 'lire')) {
-		foreach (array('movements' => 'KreaBankNavMovements', 'bankstatement' => 'KreaBankBankStatement', 'statement' => 'KreaBankNavStatements', 'reconcile' => 'KreaBankReconcile') as $page => $label) {
+		foreach (array('bankstatement' => 'KreaBankBankStatement', 'statement' => 'KreaBankNavStatements') as $page => $label) {
 			$head[] = array(kreabankBankingUrl($page, $accountId), $langs->trans($label), $page);
 		}
-	}
-	if ($user->hasRight('banque', 'lire')) {
-		$head[] = array(kreabankWorkspaceUrl('feed', $accountId), $langs->trans('KreaBankNavConnections'), 'feed');
-	}
-	if ($user->hasRight('kreabank', 'reconciliation', 'read') && $user->hasRight('banque', 'lire')) {
+		if (empty($user->socid)) {
+			$head[] = array(kreabankBankingUrl('worklist', $accountId), $langs->trans('KreaBankReconcile'), 'worklist');
+			$head[] = array(kreabankWorkspaceUrl('monthlyreport', $accountId), $langs->trans('KreaBankMonthlyNav'), 'monthlyreport');
+			$head[] = array(kreabankBankingUrl('movements', $accountId), $langs->trans('KreaBankNavMovements'), 'movements');
+		}
 		$head[] = array(kreabankWorkspaceUrl('history', $accountId), $langs->trans('KreaBankNavHistory'), 'history');
 	}
 	return $head;
@@ -314,6 +322,9 @@ function kreabankIsTokenValid($token = null)
 		return false;
 	}
 
+	// Both values are secrets of this session only. Native Dolibarr keeps them equal unless
+	// MAIN_SECURITY_CSRF_TOKEN_RENEWAL_ON_EACH_CALL is set; with it, background scan and
+	// multi-tab POSTs legitimately carry the token rendered for the following request.
 	$currentToken = function_exists('currentToken') ? (string) currentToken() : '';
 	$newToken = function_exists('newToken') ? (string) newToken() : '';
 
@@ -325,22 +336,4 @@ function kreabankIsTokenValid($token = null)
 	}
 
 	return false;
-}
-
-/**
- * Translate a document type or reconciliation strategy for display.
- *
- * @param string $type Stored type or strategy
- * @return string Translated label, or the readable original for unknown types
- */
-function kreabankTypeLabel($type)
-{
-	global $langs;
-
-	$aliases = array('invoice_supplier' => 'supplier_invoice', 'payment_linked' => 'payment', 'payment_supplier_linked' => 'payment_supplier', 'bank_line' => 'native_bank');
-	$type = isset($aliases[$type]) ? $aliases[$type] : $type;
-	$key = 'KreaBankType' . str_replace(' ', '', ucwords(str_replace('_', ' ', $type)));
-	$label = $langs->transnoentities($key);
-
-	return $label !== $key ? $label : str_replace('_', ' ', $type);
 }

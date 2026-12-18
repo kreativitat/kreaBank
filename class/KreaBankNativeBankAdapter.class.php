@@ -8,6 +8,8 @@
  */
 
 require_once DOL_DOCUMENT_ROOT . '/compta/bank/class/account.class.php';
+require_once __DIR__ . '/KreaBankWriteOffNativeTrait.php';
+require_once __DIR__ . '/KreaBankOpeningBalance.class.php';
 
 /**
  * Adapter to persist KreaBank statement imports and native reconciliation links.
@@ -17,6 +19,7 @@ require_once DOL_DOCUMENT_ROOT . '/compta/bank/class/account.class.php';
  */
 class KreaBankNativeBankAdapter
 {
+	use KreaBankWriteOffNativeTrait;
 	/** @var DoliDB */
 	protected $db;
 
@@ -66,6 +69,14 @@ class KreaBankNativeBankAdapter
 		return $modes;
 	}
 
+	/** Native bank.num_chq is limited to 50 characters; imported evidence remains complete in metadata. */
+	public static function nativePaymentReference($reference)
+	{
+		$reference = (string) $reference;
+		if (dol_strlen($reference) <= 50) { return $reference; }
+		return dol_substr($reference, 0, 33) . '-' . substr(hash('sha256', $reference), 0, 16);
+	}
+
 	/**
 	 * Ensure all native-assistant storage objects exist.
 	 *
@@ -75,6 +86,17 @@ class KreaBankNativeBankAdapter
 	{
 		$this->ensureMetaTable();
 		$this->ensureStagingTables();
+	}
+
+	/**
+	 * The shared service verified this deployed schema version already; skip per-request DDL.
+	 *
+	 * @return void
+	 */
+	public function markSchemaVerified()
+	{
+		$this->metaTableChecked = true;
+		$this->stagingTablesChecked = true;
 	}
 
 	/**
@@ -302,6 +324,7 @@ class KreaBankNativeBankAdapter
 		$sql .= " AND b.num_releve IS NOT NULL AND b.num_releve <> ''";
 		$sql .= $this->buildPendingLinesStatusSql((bool) $includeSkipped);
 		$sql .= ' AND b.rappro = 0';
+		$sql .= ' AND NOT (' . KreaBankOpeningBalance::historicalSql($this->db, $this->entity, 'ba.rowid', 'COALESCE(l.operation_date,b.dateo)', 'ba.currency_code') . ')';
 		$sql .= $this->buildPendingLinesFilterSql((array) $filters);
 		$sql .= $this->buildPendingLinesOrderBySql((string) $sortfield, (string) $sortorder);
 		$sql .= $this->db->plimit((int) $limit, (int) $offset);
@@ -364,6 +387,7 @@ class KreaBankNativeBankAdapter
 		$sql .= " AND s.ref IS NOT NULL AND s.ref <> ''";
 		$sql .= ' AND m.rowid IS NULL';
 		$sql .= ' AND (b.rowid IS NULL OR b.rappro = 0)';
+		$sql .= ' AND NOT (' . KreaBankOpeningBalance::historicalSql($this->db, $this->entity, 'ba.rowid', 'l.operation_date', 'l.currency') . ')';
 		$sql .= $this->buildPendingLinesStatusSql((bool) $includeSkipped);
 		$sql .= $this->buildPendingLinesFilterSql((array) $filters);
 		$sql .= $this->buildPendingLinesOrderBySql((string) $sortfield, (string) $sortorder);
@@ -410,6 +434,7 @@ class KreaBankNativeBankAdapter
 		$sql .= " AND b.num_releve IS NOT NULL AND b.num_releve <> ''";
 		$sql .= $this->buildPendingLinesStatusSql((bool) $includeSkipped);
 		$sql .= ' AND b.rappro = 0';
+		$sql .= ' AND NOT (' . KreaBankOpeningBalance::historicalSql($this->db, $this->entity, 'ba.rowid', 'COALESCE(l.operation_date,b.dateo)', 'ba.currency_code') . ')';
 		$sql .= $this->buildPendingLinesFilterSql((array) $filters);
 
 		$resql = $this->db->query($sql);
@@ -459,6 +484,7 @@ class KreaBankNativeBankAdapter
 		$sql .= " AND s.ref IS NOT NULL AND s.ref <> ''";
 		$sql .= ' AND m.rowid IS NULL';
 		$sql .= ' AND (b.rowid IS NULL OR b.rappro = 0)';
+		$sql .= ' AND NOT (' . KreaBankOpeningBalance::historicalSql($this->db, $this->entity, 'ba.rowid', 'l.operation_date', 'l.currency') . ')';
 		$sql .= $this->buildPendingLinesStatusSql((bool) $includeSkipped);
 		$sql .= $this->buildPendingLinesFilterSql((array) $filters);
 
@@ -525,7 +551,7 @@ class KreaBankNativeBankAdapter
 	 * @param string $paymentOperationCode Explicit active method for a reviewed native payment
 	 * @return int
 	 */
-	public function ensureNativeLineForStatementLine($lineId, $isTransfer = false, $cardReceipt = false, $receiptOperationCode = '', $paymentOperationCode = '')
+	public function ensureNativeLineForStatementLine($lineId, $isTransfer = false, $cardReceipt = false, $receiptOperationCode = '', $paymentOperationCode = '', $manualPrefill = array())
 	{
 		$this->ensureMetaTable();
 		$this->ensureStagingTables();
@@ -554,7 +580,15 @@ class KreaBankNativeBankAdapter
 
 		$account = $this->assertBankAccountIsOpen((int) $line['bank_account_id']);
 		$dateo = $this->toTimestamp((string) $line['operation_date']);
-		$datev = $this->toTimestamp((string) ($cardReceipt && empty($line['value_date']) ? $line['operation_date'] : $line['value_date']));
+		$valueDate = (string) ($line['value_date'] ?? '');
+		if ($isTransfer || $cardReceipt) {
+			if ($valueDate === '') { $valueDate = (string) $line['operation_date']; }
+			if (!preg_match('/^([0-9]{4})-([0-9]{2})-([0-9]{2})$/D', $valueDate, $dateParts)
+				|| !checkdate((int) $dateParts[2], (int) $dateParts[3], (int) $dateParts[1])) {
+				throw new RuntimeException('Transfer or receipt value date is invalid');
+			}
+		}
+		$datev = $this->toTimestamp($valueDate);
 		$amount = (float) price2num((string) $line['amount'], 'MU');
 		if ($cardReceipt && ($isTransfer || $amount <= 0)) { throw new Exception('Card receipts require a positive non-transfer movement'); }
 		if ($cardReceipt && !array_key_exists((string) $receiptOperationCode, self::activePaymentModes($this->db, true))) {
@@ -565,9 +599,16 @@ class KreaBankNativeBankAdapter
 		}
 		$operationCode = $paymentOperationCode !== '' ? $paymentOperationCode : ($cardReceipt ? (string) $receiptOperationCode : ($isTransfer ? 'VIR' : $this->guessOperationCode($amount)));
 		$label = $this->buildLabel($line);
-		$numChq = (string) (!empty($line['payment_reference']) ? $line['payment_reference'] : $line['bank_reference']);
+		$numChq = self::nativePaymentReference(!empty($line['payment_reference']) ? $line['payment_reference'] : $line['bank_reference']);
 		$statementRef = !empty($line['statement_ref']) ? (string) $line['statement_ref'] : '';
 		$notePrivate = 'KreaBank staged import ' . dol_escape_htmltag((string) $line['source_type']) . ' / ' . dol_escape_htmltag((string) $line['source_file']);
+		if ($manualPrefill) {
+			if ($paymentOperationCode === '' || !preg_match('/^[a-z0-9_.-]{1,32}$/iD', (string) ($manualPrefill['accounting_account'] ?? ''))
+				|| trim((string) ($manualPrefill['label'] ?? '')) === '') { throw new RuntimeException('Invalid reviewed bank-rule prefill'); }
+			$label = $manualPrefill['label'];
+			$notePrivate .= ' / Reviewed accounting hint: ' . $manualPrefill['accounting_account']
+				. ' / Reviewed VAT hint: ' . KreaBankDecimal::normalize($manualPrefill['vat']) . '%';
+		}
 
 		$newLineId = $account->addline(
 			$dateo,
@@ -703,7 +744,7 @@ class KreaBankNativeBankAdapter
 	 * @param int $lineId
 	 * @return bool
 	 */
-	public function markStatementLinePending($lineId)
+	public function markStatementLinePending($lineId, $source = null)
 	{
 		$this->ensureMetaTable();
 		$this->ensureStagingTables();
@@ -714,7 +755,7 @@ class KreaBankNativeBankAdapter
 		$nativeLineId = 0;
 		$hasStagedRow = false;
 		$clearNativeLineBinding = false;
-		$line = $this->getStagedLineById($lineId);
+		$line = $source === 'native' ? null : $this->getStagedLineById($lineId);
 		if (!empty($line)) {
 			$hasStagedRow = true;
 		}
@@ -756,72 +797,9 @@ class KreaBankNativeBankAdapter
 			$stagingUpdated = true;
 		}
 
-		return ($metaUpdated || $stagingUpdated);
+		return ($metaUpdated || $stagingUpdated || $source === 'native');
 	}
 
-	/**
-	 * Mark one imported line as manually skipped/deferred.
-	 *
-	 * @param int $lineId
-	 * @param int $nativeLineId
-	 * @return bool
-	 */
-	public function markStatementLineSkipped($lineId, $nativeLineId = 0)
-	{
-		$this->ensureMetaTable();
-		$this->ensureStagingTables();
-		$lineId = (int) $lineId;
-		if ($lineId <= 0) {
-			return false;
-		}
-
-		$nativeLineId = (int) $nativeLineId;
-		$hasStagedRow = false;
-		$sqlStageMap = 'SELECT fk_native_bank_line';
-		$sqlStageMap .= ' FROM ' . $this->db->prefix() . 'kreabank_statement_line';
-		$sqlStageMap .= ' WHERE entity = ' . ((int) $this->entity);
-		$sqlStageMap .= ' AND rowid = ' . $lineId;
-		$sqlStageMap .= $this->db->plimit(1, 0);
-		$resStageMap = $this->db->query($sqlStageMap);
-		if ($resStageMap && ($objStageMap = $this->db->fetch_object($resStageMap))) {
-			$hasStagedRow = true;
-			if ($nativeLineId <= 0) {
-				$nativeLineId = (int) $objStageMap->fk_native_bank_line;
-			}
-		}
-		if ($nativeLineId <= 0 && !$hasStagedRow) {
-			$nativeLineId = $lineId;
-		}
-
-		$metaUpdated = false;
-		if ($nativeLineId > 0 && $this->hasManagedNativeLine($nativeLineId)) {
-			$sqlMeta = 'UPDATE ' . $this->db->prefix() . 'kreabank_bankmeta';
-			$sqlMeta .= ' SET status = 3';
-			$sqlMeta .= ' WHERE entity = ' . ((int) $this->entity);
-			$sqlMeta .= ' AND fk_bank_line = ' . ((int) $nativeLineId);
-			if (!$this->db->query($sqlMeta)) {
-				return false;
-			}
-			$metaUpdated = true;
-		}
-
-		$stagingUpdated = false;
-		if ($hasStagedRow) {
-			$sqlStage = 'UPDATE ' . $this->db->prefix() . 'kreabank_statement_line';
-			$sqlStage .= ' SET status = 3, allocated_amount = 0';
-			if ($nativeLineId > 0) {
-				$sqlStage .= ', fk_native_bank_line = ' . ((int) $nativeLineId);
-			}
-			$sqlStage .= ' WHERE entity = ' . ((int) $this->entity);
-			$sqlStage .= ' AND rowid = ' . $lineId;
-			if (!$this->db->query($sqlStage)) {
-				return false;
-			}
-			$stagingUpdated = true;
-		}
-
-		return ($metaUpdated || $stagingUpdated);
-	}
 
 	/**
 	 * Remove KreaBank skip note markers from one native bank line note.
@@ -902,6 +880,7 @@ class KreaBankNativeBankAdapter
 		if ($lineId <= 0) {
 			return -1;
 		}
+		$this->assertOutsideOpening($lineId);
 
 		$line = new AccountLine($this->db);
 		if ($line->fetch($lineId) <= 0) {
@@ -912,7 +891,16 @@ class KreaBankNativeBankAdapter
 		// Transaction dependency:
 		// callers must persist KreaBank meta/staging reconciliation status in the same DB transaction
 		// (see KreaBankService::reconcileLine -> markStatementLineReconciled) to keep native + helper tables coherent.
-		return (int) $line->update_conciliation($this->user, (int) $categoryId, 1);
+		$result = (int) $line->update_conciliation($this->user, (int) $categoryId, 1);
+		if ($result > 0 && (int) $categoryId > 0) {
+			// Native update_conciliation ignores category INSERT errors; verify its effect before audit/commit.
+			$p = $this->db->prefix();
+			$check = $this->db->query("SELECT c.rowid FROM {$p}category_bankline cb JOIN {$p}categorie c ON c.rowid=cb.fk_categ"
+				. " JOIN {$p}bank b ON b.rowid=cb.lineid JOIN {$p}bank_account ba ON ba.rowid=b.fk_account"
+				. ' WHERE c.entity=' . $this->entity . ' AND ba.entity=' . $this->entity . ' AND b.rowid=' . $lineId . ' AND c.rowid=' . (int) $categoryId);
+			if (!$check || !$this->db->fetch_object($check)) { return -1; }
+		}
+		return $result;
 	}
 
 	/**
@@ -921,20 +909,33 @@ class KreaBankNativeBankAdapter
 	 * @param int $lineId
 	 * @return int
 	 */
-	public function unconciliateLine($lineId)
+	public function unconciliateLine($lineId, $statementRef = '')
 	{
 		$lineId = (int) $lineId;
 		if ($lineId <= 0) {
 			return -1;
 		}
+		$this->assertOutsideOpening($lineId);
 
 		$line = new AccountLine($this->db);
 		if ($line->fetch($lineId) <= 0) {
 			return -1;
 		}
-		$line->num_releve = '';
+		$line->num_releve = (string) $statementRef;
 
 		return (int) $line->update_conciliation($this->user, 0, 0);
+	}
+
+	/** Opening acceptance is immutable through ordinary reconciliation and Undo. */
+	private function assertOutsideOpening($lineId)
+	{
+		$historical = KreaBankOpeningBalance::historicalSql($this->db, $this->entity, 'ba.rowid', 'b.dateo', 'ba.currency_code');
+		if ($historical === '0=1') { return; }
+		$p = $this->db->prefix();
+		$result = $this->db->query("SELECT b.rowid FROM {$p}bank b JOIN {$p}bank_account ba ON ba.rowid=b.fk_account"
+			. ' WHERE ba.entity=' . $this->entity . ' AND b.rowid=' . (int) $lineId . ' AND (' . $historical . ')');
+		if (!$result) { throw new RuntimeException('KreaBankOpeningDatabaseError'); }
+		if ($this->db->fetch_object($result)) { throw new DomainException('KreaBankOpeningAlreadyApplied'); }
 	}
 
 	/** Account-only equivalent of the native bank form; caller holds account/source/native locks. */
@@ -1007,7 +1008,7 @@ class KreaBankNativeBankAdapter
 	 * @param array<int,int> $lineIds
 	 * @return array<int,array<int,array<string,mixed>>>
 	 */
-	public function getLineLinksBatch($lineIds)
+	public function getLineLinksBatch($lineIds, $source = null)
 	{
 		$out = array();
 		$normalizedLineIds = array();
@@ -1023,45 +1024,50 @@ class KreaBankNativeBankAdapter
 			return $out;
 		}
 
-		$this->ensureStagingTables();
-		$lineIdSql = implode(',', $normalizedLineIds);
 		$lineToNative = array();
-		$resolvedAsStaged = array();
-		foreach ($normalizedLineIds as $lineId) {
-			if ($this->hasManagedNativeLine((int) $lineId)) {
-				$lineToNative[(int) $lineId] = (int) $lineId;
+		if ($source === 'native') {
+			// Explicit native IDs must never pass through the mixed staging lookup.
+			$lineToNative = $normalizedLineIds;
+		} else {
+			$this->ensureStagingTables();
+			$lineIdSql = implode(',', $normalizedLineIds);
+			$resolvedAsStaged = array();
+			foreach ($normalizedLineIds as $lineId) {
+				if ($this->hasManagedNativeLine((int) $lineId)) {
+					$lineToNative[(int) $lineId] = (int) $lineId;
+				}
 			}
-		}
-		$sqlLineMap = 'SELECT l.rowid as line_id, l.fk_native_bank_line as native_line_id';
-		$sqlLineMap .= ' FROM ' . $this->db->prefix() . 'kreabank_statement_line as l';
-		$sqlLineMap .= ' WHERE l.entity = ' . ((int) $this->entity);
-		$sqlLineMap .= ' AND l.rowid IN (' . $lineIdSql . ')';
-		$resLineMap = $this->db->query($sqlLineMap);
-		if (!$resLineMap) {
-			throw new Exception($this->db->lasterror());
-		}
-		while ($objMap = $this->db->fetch_object($resLineMap)) {
-			$lineId = (int) $objMap->line_id;
-			if (isset($lineToNative[$lineId])) {
-				continue;
+			$sqlLineMap = 'SELECT l.rowid as line_id, l.fk_native_bank_line as native_line_id';
+			$sqlLineMap .= ' FROM ' . $this->db->prefix() . 'kreabank_statement_line as l';
+			$sqlLineMap .= ' WHERE l.entity = ' . ((int) $this->entity);
+			$sqlLineMap .= ' AND l.rowid IN (' . $lineIdSql . ')';
+			$resLineMap = $this->db->query($sqlLineMap);
+			if (!$resLineMap) {
+				throw new Exception($this->db->lasterror());
 			}
-			$nativeLineId = (int) $objMap->native_line_id;
-			$resolvedAsStaged[$lineId] = true;
-			if ($nativeLineId > 0) {
-				$lineToNative[$lineId] = $nativeLineId;
+			while ($objMap = $this->db->fetch_object($resLineMap)) {
+				$lineId = (int) $objMap->line_id;
+				if (isset($lineToNative[$lineId])) {
+					continue;
+				}
+				$nativeLineId = (int) $objMap->native_line_id;
+				$resolvedAsStaged[$lineId] = true;
+				if ($nativeLineId > 0) {
+					$lineToNative[$lineId] = $nativeLineId;
+				}
 			}
-		}
 
-		// Legacy-native calls can still send native line ids directly.
-		foreach ($normalizedLineIds as $lineId) {
-			if (!isset($resolvedAsStaged[$lineId])) {
-				$lineToNative[$lineId] = (int) $lineId;
+			// Legacy-native calls can still send native line ids directly.
+			foreach ($normalizedLineIds as $lineId) {
+				if (!isset($resolvedAsStaged[$lineId])) {
+					$lineToNative[$lineId] = (int) $lineId;
+				}
 			}
-		}
-		if (empty($lineToNative)) {
-			return $out;
-		}
+			if (empty($lineToNative)) {
+				return $out;
+			}
 
+		}
 		$nativeToLineIds = array();
 		foreach ($lineToNative as $lineId => $nativeLineId) {
 			if ($nativeLineId <= 0) {
@@ -1080,8 +1086,8 @@ class KreaBankNativeBankAdapter
 		$nativeIdSql = implode(',', $nativeIds);
 		$lineDateByNative = array();
 		$sqlDates = 'SELECT rowid, dateo';
-		$sqlDates .= ' FROM ' . $this->db->prefix() . 'bank';
-		$sqlDates .= ' WHERE rowid IN (' . $nativeIdSql . ')';
+		$sqlDates .= ' FROM ' . $this->db->prefix() . 'bank WHERE fk_account IN (SELECT rowid FROM ' . $this->db->prefix() . 'bank_account WHERE entity=' . $this->entity . ')';
+		$sqlDates .= ' AND rowid IN (' . $nativeIdSql . ')';
 		$resDates = $this->db->query($sqlDates);
 		if (!$resDates) {
 			throw new Exception($this->db->lasterror());
@@ -1093,7 +1099,7 @@ class KreaBankNativeBankAdapter
 		$linksByNative = array();
 		$sqlLinks = 'SELECT fk_bank, url_id, url, label, type';
 		$sqlLinks .= ' FROM ' . $this->db->prefix() . 'bank_url';
-		$sqlLinks .= ' WHERE fk_bank IN (' . $nativeIdSql . ')';
+		$sqlLinks .= ' WHERE fk_bank IN (' . $nativeIdSql . ') AND fk_bank IN (SELECT b.rowid FROM ' . $this->db->prefix() . 'bank b JOIN ' . $this->db->prefix() . 'bank_account ba ON ba.rowid=b.fk_account WHERE ba.entity=' . $this->entity . ')';
 		$sqlLinks .= ' ORDER BY fk_bank ASC, rowid ASC';
 		$resLinks = $this->db->query($sqlLinks);
 		if (!$resLinks) {
@@ -1214,6 +1220,36 @@ class KreaBankNativeBankAdapter
 		$this->ensureMetaTable();
 		$this->ensureStagingTables();
 
+		// The reconciled check and the delete share one transaction and row locks:
+		// a concurrent reconciliation either finishes first (and blocks) or waits.
+		if (!$this->db->begin()) {
+			throw new Exception('Failed to start database transaction');
+		}
+		try {
+			if (!$this->db->query('SELECT rowid FROM ' . $this->db->prefix() . 'bank_account WHERE entity = ' . ((int) $this->entity) . ' AND rowid = ' . ((int) $bankAccountId) . ' FOR UPDATE')) {
+				throw new Exception('Cannot lock bank statement owner');
+			}
+			$result = $this->deleteImportedStatementLocked($bankAccountId, $statementRef, $allowReconciled);
+			$this->db->commit();
+		} catch (Exception $e) {
+			$this->db->rollback();
+			throw $e;
+		}
+
+		return $result;
+	}
+
+	/**
+	 * Delete one imported statement inside the caller's transaction and account lock.
+	 *
+	 * @param int $bankAccountId
+	 * @param string $statementRef
+	 * @param bool $allowReconciled
+	 * @return array<string,mixed>
+	 */
+	private function deleteImportedStatementLocked($bankAccountId, $statementRef, $allowReconciled = false)
+	{
+
 		$bankAccountId = (int) $bankAccountId;
 		$statementRef = trim((string) $statementRef);
 		if ($bankAccountId <= 0 || $statementRef === '') {
@@ -1230,6 +1266,7 @@ class KreaBankNativeBankAdapter
 		$sqlStatement .= ' AND bank_account_id = ' . $bankAccountId;
 		$sqlStatement .= ' AND ref = ' . $this->sqlText($statementRef);
 		$sqlStatement .= $this->db->plimit(1, 0);
+		$sqlStatement .= ' FOR UPDATE';
 		$resStatement = $this->db->query($sqlStatement);
 		$objStatement = ($resStatement ? $this->db->fetch_object($resStatement) : null);
 		if (empty($objStatement->rowid)) {
@@ -1237,12 +1274,15 @@ class KreaBankNativeBankAdapter
 		}
 		$statementId = (int) $objStatement->rowid;
 
-		$sqlLines = 'SELECT l.rowid, l.fk_native_bank_line, l.status, b.rappro';
+		$sqlLines = 'SELECT l.rowid, l.fk_native_bank_line, l.status, b.rappro, ('
+			. KreaBankOpeningBalance::historicalSql($this->db, $this->entity, 's.bank_account_id', 'l.operation_date', 'l.currency') . ') opening_reconciled';
 		$sqlLines .= ' FROM ' . $this->db->prefix() . 'kreabank_statement_line as l';
+		$sqlLines .= ' JOIN ' . $this->db->prefix() . 'kreabank_statement s ON s.rowid=l.fk_statement AND s.entity=l.entity';
 		$sqlLines .= ' LEFT JOIN ' . $this->db->prefix() . 'bank as b ON b.rowid = l.fk_native_bank_line';
 		$sqlLines .= ' WHERE l.entity = ' . ((int) $this->entity);
 		$sqlLines .= ' AND l.fk_statement = ' . $statementId;
 		$sqlLines .= ' ORDER BY l.rowid ASC';
+		$sqlLines .= ' FOR UPDATE';
 		$resLines = $this->db->query($sqlLines);
 		if (!$resLines) {
 			throw new Exception($this->db->lasterror());
@@ -1251,6 +1291,7 @@ class KreaBankNativeBankAdapter
 		$rows = array();
 		$reconciledCount = 0;
 		while ($obj = $this->db->fetch_object($resLines)) {
+			if (!empty($obj->opening_reconciled)) { throw new DomainException('KreaBankOpeningAlreadyApplied'); }
 			$rows[] = $obj;
 			$isReconciled = ((int) $obj->status === 2 || (int) $obj->rappro === 1);
 			if ($isReconciled) {
@@ -1286,6 +1327,15 @@ class KreaBankNativeBankAdapter
 		}
 
 		try {
+			require_once __DIR__ . '/KreaBankPaymentBatchProjection.class.php';
+			if (KreaBankPaymentBatchProjection::available($this->db)) {
+				$p = $this->db->prefix();
+				$lock = $this->db->query("SELECT rowid FROM {$p}bank_account WHERE entity=" . (int) $this->entity . " AND rowid=$bankAccountId FOR UPDATE");
+				if (!$lock) { throw new Exception('Cannot lock bank statement owner'); }
+				$groups = $this->db->query("SELECT g.rowid FROM {$p}kreabank_payment_batch g JOIN {$p}kreabank_statement_line l ON l.rowid=g.fk_statement_line AND l.entity=g.entity"
+					. ' WHERE g.entity=' . (int) $this->entity . " AND l.fk_statement=$statementId AND g.status=1 FOR UPDATE");
+				if (!$groups || $this->db->fetch_object($groups)) { throw new Exception('Undo payment batches before deleting their statement'); }
+			}
 			foreach ($rows as $obj) {
 				$lineId = (int) $obj->rowid;
 				$nativeLineId = (int) $obj->fk_native_bank_line;
@@ -1699,7 +1749,7 @@ class KreaBankNativeBankAdapter
 	 */
 	protected function deleteLegacyImportedStatement($bankAccountId, $statementRef, $allowReconciled = false)
 	{
-		$sql = 'SELECT b.rowid, b.rappro';
+		$sql = 'SELECT b.rowid, b.rappro, (' . KreaBankOpeningBalance::historicalSql($this->db, $this->entity, 'ba.rowid', 'b.dateo', 'ba.currency_code') . ') opening_reconciled';
 		$sql .= ' FROM ' . $this->db->prefix() . 'bank as b';
 		$sql .= ' INNER JOIN ' . $this->db->prefix() . 'bank_account as ba ON ba.rowid = b.fk_account';
 		$sql .= ' INNER JOIN ' . $this->db->prefix() . 'kreabank_bankmeta as m ON m.entity = ' . ((int) $this->entity) . ' AND m.fk_bank_line = b.rowid';
@@ -1707,6 +1757,7 @@ class KreaBankNativeBankAdapter
 		$sql .= ' AND b.fk_account = ' . ((int) $bankAccountId);
 		$sql .= ' AND b.num_releve = ' . $this->sqlText($statementRef);
 		$sql .= ' ORDER BY b.rowid ASC';
+		$sql .= ' FOR UPDATE';
 		$resql = $this->db->query($sql);
 		if (!$resql) {
 			throw new Exception($this->db->lasterror());
@@ -1715,6 +1766,7 @@ class KreaBankNativeBankAdapter
 		$lineIds = array();
 		$reconciledCount = 0;
 		while ($obj = $this->db->fetch_object($resql)) {
+			if (!empty($obj->opening_reconciled)) { throw new DomainException('KreaBankOpeningAlreadyApplied'); }
 			$lineIds[] = (int) $obj->rowid;
 			if ((int) $obj->rappro === 1) {
 				$reconciledCount++;

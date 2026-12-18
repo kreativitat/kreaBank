@@ -12,7 +12,7 @@ $rootDir = dirname(__DIR__);
 $serviceFile = $rootDir.'/class/KreaBankService.class.php';
 $nativeFile = $rootDir.'/class/KreaBankNativeBankAdapter.class.php';
 $bulkFile = $rootDir.'/bulkmatch.php';
-$reconcileFile = $rootDir.'/reconcile.php';
+$reconcileFile = $rootDir.'/line_workspace.inc.php';
 $pendingFile = $rootDir.'/pending.php';
 $historyFile = $rootDir.'/history.php';
 $importFile = $rootDir.'/import.php';
@@ -91,9 +91,9 @@ if ($undoBody === '') {
 	$errors[] = 'Unable to parse undoReconciliation body';
 } else {
 	$assertContains($undoBody, 'if (!$this->db->begin()) {', 'undo should validate DB transaction start', $errors);
-	$assertContains($undoBody, '$this->db->commit();', 'undo should commit DB transaction', $errors);
+	$assertContains($undoBody, 'if (!$this->db->commit())', 'undo should validate DB commit', $errors);
 	$assertContains($undoBody, '$this->db->rollback();', 'undo should rollback on failure', $errors);
-	$assertContains($undoBody, 'if (!$this->native->markStatementLinePending($lineId))', 'undo should validate staged line reset', $errors);
+	$assertContains($undoBody, 'if (!$this->native->markStatementLinePending($lineId, $source))', 'undo should validate staged line reset', $errors);
 }
 
 $reconcileBody = $extractFunctionBody($serviceSource, 'reconcileLine');
@@ -116,7 +116,11 @@ if ($pendingBody === '') {
 	$assertContains($pendingBody, 'fk_native_bank_line = NULL', 'pending reset should clear external native bank bindings', $errors);
 }
 
-$deleteImportedBody = $extractFunctionBody($nativeSource, 'deleteImportedStatement');
+$deleteImportedLockBody = $extractFunctionBody($nativeSource, 'deleteImportedStatement');
+$assertContains($deleteImportedLockBody, "' FOR UPDATE'", 'statement deletion should lock its owner account before checking reconciled lines', $errors);
+$assertContains($deleteImportedLockBody, '$this->deleteImportedStatementLocked($bankAccountId, $statementRef, $allowReconciled)', 'statement deletion should check and delete inside one locked transaction', $errors);
+$deleteImportedBody = $extractFunctionBody($nativeSource, 'deleteImportedStatementLocked');
+$assertContains($deleteImportedBody, '$sqlLines .= \' FOR UPDATE\';', 'statement deletion should lock the lines it counts as reconciled', $errors);
 if ($deleteImportedBody === '') {
 	$errors[] = 'Unable to parse deleteImportedStatement body';
 } else {
@@ -245,7 +249,7 @@ $assertContains($serviceSource, 'return 64;', 'service should use 64 hashed bins
 $assertContains($serviceSource, 'flock($handle, LOCK_EX) ? fwrite($handle, $payloadJson)', 'service should write batch ML cache through the exclusively created private temp handle with lock', $errors);
 $assertContains($serviceSource, 'if (!rename($tmpPath, $path))', 'service should atomically replace batch ML cache file after temp write', $errors);
 $assertContains($serviceSource, "\$nativeLinkedPaymentIds = array(", 'service should track native-linked payment ids for dedupe', $errors);
-$assertContains($serviceSource, '$appendDocuments($this->getOpenNativeBankDocuments(0, $limit, $anchorDate, $intervalDays, $excludeNativeLineId, (int) $bankAccountId));', 'service should search native bank rows without direction filter when staged import direction is unreliable', $errors);
+$assertContains($serviceSource, '$appendDocuments($this->getOpenNativeBankDocuments(0, $limit, $anchorDate, $intervalDays, $excludeNativeLineId, (int) $bankAccountId, 0, (bool) $includeCustomerTransfers));', 'service should search native bank rows without direction filter when staged import direction is unreliable', $errors);
 $assertContains($serviceSource, "if (\$docType === 'payment_linked' && isset(\$nativeLinkedPaymentIds['payment'][\$docId]))", 'service should suppress linked customer payment duplicates when native candidate already exists', $errors);
 $assertContains($serviceSource, "if (\$docType === 'payment_supplier_linked' && isset(\$nativeLinkedPaymentIds['payment_supplier'][\$docId]))", 'service should suppress linked supplier payment duplicates when native candidate already exists', $errors);
 $assertContains($serviceSource, 'public function predictSupplierForLine(', 'service should expose supplier ML prediction API', $errors);
@@ -255,7 +259,7 @@ $assertContains($serviceSource, 'public function getAuditRetentionDiagnostics(',
 $assertContains($serviceSource, 'public function purgeAuditRowsOlderThanRetention(', 'service should expose audit retention purge API', $errors);
 $assertContains($serviceSource, "'minimum_gap_pct' => 15", 'supplier ML should expose minimum confidence gap guard', $errors);
 $assertContains($serviceSource, 'low_confidence_gap', 'supplier ML should distinguish low-gap predictions from low-confidence predictions', $errors);
-$assertContains($serviceSource, 'public function createQuickSupplierInvoiceAndReconcile(', 'service should expose quick supplier invoice reconciliation API', $errors);
+if (strpos($serviceSource, 'function createQuickSupplierInvoiceAndReconcile(') !== false) { $errors[] = 'Removed supplier invoice creation must not remain callable'; }
 $openInvoiceBody = $extractFunctionBody($serviceSource, 'getOpenInvoiceDocuments');
 if ($openInvoiceBody === '') {
 	$errors[] = 'Unable to parse getOpenInvoiceDocuments body';
@@ -302,7 +306,7 @@ if (strpos($serviceSource, 'ensureSupplierInvoicePaidAfterPayment') !== false) {
 $assertContains($nativeSource, 'public function getLineLinksBatch(', 'native adapter should expose batch links API', $errors);
 $assertContains($nativeSource, 'protected function hasManagedNativeLine(', 'native adapter should distinguish imported native lines from reused external ones', $errors);
 $assertContains($nativeSource, "'operation_date' => 'l.operation_date'", 'native adapter pending sort allowlist should expose logical operation_date key', $errors);
-$assertContains($historySource, 'getLineLinksBatch(', 'history should use batch link retrieval', $errors);
+$assertContains($historySource, '$historyReader->links(', 'history should use namespaced batch link retrieval', $errors);
 $assertContains($importSource, 'KREABANK_IMPORT_WIZARD_TTL', 'import wizard should support stale session TTL', $errors);
 $assertContains($importSource, "glob(\$wizardImportTempDir . '/wiz_*')", 'import wizard should garbage-collect stale temp files', $errors);
 $assertContains($importSource, 'setEventMessages($langs->trans(\'ErrorFieldRequired\', $langs->trans(\'BankAccount\')), null, \'warnings\');', 'import analysis should warn but not abort when bank account is missing', $errors);
@@ -324,9 +328,9 @@ foreach (array('preparedRecentRows', 'preparedAuditRows') as $rowsVariable) {
 		$errors[] = 'History and audit must sort their complete bounded result before pagination: ' . $rowsVariable;
 	}
 }
-$assertContains($historySource, '$recent = $service->getRecentReconciliations($historyPoolLimit, 0, $navigationAccountId);', 'history should fetch account-scoped reconciliations using bounded pool limit', $errors);
-$assertContains($historySource, '$auditRows = $service->getAuditHistory($auditPoolLimit);', 'history should fetch audit rows using bounded pool limit', $errors);
-$assertContains($historySource, '$isAllowedAbsoluteUrlPrefix = static function ($urlPrefix) use ($currentHttpHost)', 'history should validate absolute document URL host before rendering links', $errors);
+$assertContains($historySource, '$recent = $historyReader->recent($historyPoolLimit, 0, $navigationAccountId);', 'history should fetch account-scoped reconciliations using bounded pool limit', $errors);
+$assertContains($historySource, '$auditRows = $historyReader->audits($auditPoolLimit);', 'history should fetch audit rows using bounded pool limit', $errors);
+$assertContains($historySource, 'kreabankHistoryDocumentUrl(', 'history should validate absolute document URL host before rendering links', $errors);
 $assertContains($historySource, '$auditDateLabel = ($auditDateTs !== false && $auditDateTs > 0) ? dol_print_date($auditDateTs, \'dayhour\') : \'<span class="opacitymedium">-</span>\';', 'history should guard invalid audit timestamps before rendering date', $errors);
 if (strpos($historySource, 'while (true)') !== false && strpos($historySource, 'getRecentReconciliations($historyFetchChunk, $recentOffset)') !== false) {
 	$errors[] = 'history should not scan the full reconciliation dataset with unbounded chunk loops';
@@ -521,7 +525,7 @@ if (strpos($serviceSource, '@unlink(') !== false) {
 if (strpos($serviceSource, 'array_fill(0, 16, 0.0)') !== false) {
 	$errors[] = 'service should not keep the old 16-bin supplier ML hash vector';
 }
-$assertContains($reconcileSource, "entry_submit_action\" value=\"supplier_invoice", 'reconcile should expose supplier invoice submit button in quick entry form', $errors);
+if (strpos($reconcileSource, 'data-krea-supplier-modal-open') !== false) { $errors[] = 'Removed supplier creation must not have a workspace button'; }
 $assertContains($reconcileSource, '$safeSuggestion = $service->getSafeSuggestion($suggestions, $safeScore);', 'manual reconciliation should use the shared automatic-match safety contract', $errors);
 $assertContains($reconcileSource, '$shouldCheck = !empty($autoSelectDocKeys[$docKey]);', 'manual reconciliation should preselect only explicitly safe or batch-selected documents', $errors);
 

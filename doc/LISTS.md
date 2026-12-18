@@ -1,5 +1,15 @@
 # List sorting
 
+The combined Bank statement uses compact status links matching Reconcile's view
+switch. They preserve the selected bank, remaining column filters, sort and page
+size, and start at page one. Native column reset retains the selected status;
+the All link clears it. Existing pending/registered/reconciled/review/skipped/
+duplicate evidence semantics are unchanged; Duplicate overlaps the other states.
+Selected-bank views omit repeated bank/source columns and ignore stale filters
+or sorts for them. All-bank views keep both. Review/duplicate warnings and native
+movement/batch links remain beside the statement description. Balance projection
+inputs remain complete and owner-scoped before either count or row filtering.
+
 Accounts align balances and actions with their column headings. Click a data
 heading to order a list; click it again to reverse direction. Arrows show the
 active order. Action and selection columns are not sortable.
@@ -60,6 +70,33 @@ history/audit filters and the bulk background flow in a signed-in test session.
 No schema, menu-registration or scheduler migration is required. Deploy the full
 module source, including the new list helper, stylesheet and script. Source
 publication alone does not update production.
+
+## Imported statements and History
+
+`statement.php` uses native column filters, sort headers and pagination for both
+its import index and individual statement lines. Import reference, account,
+import date and source/native/reconciled counts filter the complete statement
+aggregate; they never reduce its input rows. Detail filters cover booking dates,
+description and visible references, exact signed amount, displayed evidence status
+and native movement ID. Count and rows share one owner-scoped outer predicate.
+Search/reset preserve the selected account and import reference.
+
+History uses native headers, search/reset and independent History/audit paging.
+Compact status tabs replace the repeated Status column and dropdown, following
+the displayed reconciled/review/reversed state. Tabs preserve the selected account,
+remaining filters, page size, both sort orders and independent audit page, while
+restarting History at page one. Header reset retains the selected status tab;
+All clears it. Review/reversal warnings remain beside the description. Its amount
+comparison retains exact source decimals. The compact global search still includes audit
+JSON. Summary totals remain available in an expandable section and keep currencies
+separate. Audit filters preserve the shared page size without a duplicate selector.
+Undo POST forms remain outside both read-only GET forms. Existing fixed 5,000-row
+windows, company/account ownership and signed Undo reviews are unchanged.
+
+Design reference: the installed Dolibarr 24 UI tables/buttons documentation and
+`bankstatement.php`. Run `php test/test_import_list.php`, `php test/test_history.php`
+and guarded `php test/test_import_list_filters_database.php`; the latter uses only
+the disposable localhost:33317 fixture. No schema or menu refresh is required.
 
 ## Combined bank statement
 
@@ -150,3 +187,33 @@ php test/test_bank_statement_filters.php
 # ONLY the guarded disposable localhost:33317/kreabank_auto_test fixture:
 php test/test_bank_statement_filters_database.php
 ```
+
+## History verification and Undo
+
+History reads both storage generations through `KreaBankHistory` and the shared
+statement projection; it never initializes the execution service on a GET. The
+fixed recent window remains 5,000 source rows, selected by booking date before
+event sorting/filtering. Reconciliation event dates, strategies and operators
+come from source/native-verified audit identities. Ambiguous untagged old events
+fall back to the booking date rather than borrowing another source's audit.
+
+The Type filter selects the displayed reconciliation strategy. Audit action,
+date, user, line and summary filters stay independent of History column filters;
+global search includes audit JSON. Credit/debit summaries retain each currency.
+Group rows verify all members and expose their individual native/document links;
+Review opens the existing account-scoped group controller. Invalid mappings are
+flagged for review and have no scalar Undo.
+
+Undo uses a private, single-use, 15-minute displayed snapshot, current company and
+permissions, exact source/native IDs, account/source/native locks and claim checks.
+It preserves the import's statement reference, changes only native conciliation
+and imported matching status, and commits its audit atomically. A stale review,
+audit failure or failed commit cannot report success. No schema migration or
+scheduler change is required. Deploy `history.php`, `class/KreaBankHistory.class.php`,
+`lib/kreabank_history.lib.php`, the service/adapter and the new translation key
+together; retain preimages for source-only rollback.
+
+Run `php test/test_history.php` without application bootstrap or a database. Run
+`php test/test_history_database.php` only against the guarded disposable
+`127.0.0.1:33317/kreabank_auto_test` fixture. Never exercise Undo on business data
+as a test.

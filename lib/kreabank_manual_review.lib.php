@@ -61,7 +61,6 @@ function kreabankManualReviewCallbacks($service, $dateTolerance, $bulkMatchMinSc
 			'payment_linked' => 1,
 			'payment_supplier_linked' => 1,
 			'customer_invoice' => 1,
-			'customer_credit_note' => 1,
 			'supplier_invoice' => 1,
 			'tax' => 1,
 			'payment_tax' => 1,
@@ -71,7 +70,7 @@ function kreabankManualReviewCallbacks($service, $dateTolerance, $bulkMatchMinSc
 
 		foreach ((array) $suggestions as $suggestion) {
 			$docType = (string) (isset($suggestion['doc_type']) ? $suggestion['doc_type'] : '');
-			if (!isset($allowedDocTypes[$docType])) {
+			if (!isset($allowedDocTypes[$docType]) && !($explicitDocument && $docType === 'customer_credit_note')) {
 				continue;
 			}
 			$matchScore = (int) (isset($suggestion['score']) ? $suggestion['score'] : 0);
@@ -186,11 +185,7 @@ function kreabankManualReviewCallbacks($service, $dateTolerance, $bulkMatchMinSc
 
 		$lineDate = !empty($line['operation_date']) ? (string) $line['operation_date'] : (!empty($line['value_date']) ? (string) $line['value_date'] : '');
 		$lineTimestamp = ($lineDate !== '' ? strtotime($lineDate) : false);
-		try {
-			$linkedDocuments = $service->getLinkedPaymentDocuments(0, 150, ($lineDate !== '' ? $lineDate : null), 365, $outstanding, (int) (!empty($line['bank_account_id']) ? $line['bank_account_id'] : 0), false);
-		} catch (Exception $e) {
-			return array();
-		}
+		$linkedDocuments = $service->getLinkedPaymentDocuments(0, 150, ($lineDate !== '' ? $lineDate : null), 365, $outstanding, (int) (!empty($line['bank_account_id']) ? $line['bank_account_id'] : 0), false);
 
 		$fallbackSuggestions = array();
 		foreach ((array) $linkedDocuments as $document) {
@@ -289,7 +284,7 @@ function kreabankManualReviewCallbacks($service, $dateTolerance, $bulkMatchMinSc
 			return array('line'=>$line,'account_review'=>$review,'suggestion'=>array('doc_type'=>'account_review','doc_id'=>0),
 				'allocation'=>0,'preselected'=>false,'is_bulk_safe'=>false);
 		}
-		$suggestionsByLine = $service->getSuggestionsForLines(array($line), 0, $dateTolerance, null, false);
+		$suggestionsByLine = $service->getSuggestionsForLines(array($line), 0, $dateTolerance, null, false, true);
 		$suggestions = $appendLinkedFallbackSuggestions($service, $line, $suggestionsByLine[$lineId] ?? array(), $dateTolerance);
 		$resolved = $resolveLineBestSuggestion($line, $suggestions);
 		if (empty($resolved['suggestion'])) {
@@ -299,19 +294,18 @@ function kreabankManualReviewCallbacks($service, $dateTolerance, $bulkMatchMinSc
 			'preselected' => !empty($resolved['is_bulk_safe']), 'is_bulk_safe' => !empty($resolved['is_bulk_safe']),
 			'score' => (int) $resolved['suggestion']['score']);
 	};
-	$prepareDocumentReviews = static function ($line) use ($service, $dateTolerance, $appendLinkedFallbackSuggestions, $resolveLineBestSuggestion) {
+	$prepareDocumentReviews = static function ($line) use ($service, $dateTolerance, $appendLinkedFallbackSuggestions, $resolveLineBestSuggestion, $singleReview) {
 		$lineId = (int) $line['rowid'];
 		if ((int) $line['status'] !== 0) {
 			return array();
 		}
 		$accountReview = !empty($line['fk_statement']) && $service->getPaymentAccountReview($lineId, array($line['bank_account_id']));
-		$suggestionsByLine = $service->getSuggestionsForLines(array($line), 0, $dateTolerance, null, false);
+		if ($accountReview) { return array(); }
+		$suggestionsByLine = $service->getSuggestionsForLines(array($line), 0, $dateTolerance, null, false, true);
 		$suggestions = $appendLinkedFallbackSuggestions($service, $line, $suggestionsByLine[$lineId] ?? array(), $dateTolerance);
+		if ($singleReview && method_exists($service, 'appendBankRuleManualSuggestions')) { $suggestions = $service->appendBankRuleManualSuggestions($line, $suggestions); }
 		$rows = array();
 		foreach ($suggestions as $suggestion) {
-			// A reviewed existing movement cannot create or move the other payment.
-			// Invoice/payment creation and matched/bulk approval keep their warning gate.
-			if ($accountReview && $suggestion['doc_type'] !== 'native_bank') { continue; }
 			if (!in_array($suggestion['doc_type'], array('native_bank', 'customer_invoice', 'customer_credit_note', 'supplier_invoice', 'payment', 'payment_supplier', 'payment_linked', 'payment_supplier_linked', 'tax', 'payment_tax'), true)) {
 				continue;
 			}
@@ -325,6 +319,8 @@ function kreabankManualReviewCallbacks($service, $dateTolerance, $bulkMatchMinSc
 			$key = $suggestion['doc_type'] . '__' . (int) $suggestion['doc_id'];
 			$rows[$key] = array('line'=>$line, 'suggestion'=>$suggestion, 'allocation'=>(float) $resolved['allocation'],
 				'preselected'=>false, 'is_bulk_safe'=>false, 'score'=>(int) $suggestion['score']);
+			if (!empty($suggestion['bank_rule'])) { $rows[$key]['bank_rule'] = $suggestion['bank_rule']; }
+			if (!empty($suggestion['bank_rule_target'])) { $rows[$key]['bank_rule_target'] = $suggestion['bank_rule_target']; }
 			if ($suggestion['doc_type'] === 'native_bank') {
 				$rows[$key]['approval_context'] = 'selected_native';
 				$rows[$key]['other_account_warning'] = (bool) $accountReview;

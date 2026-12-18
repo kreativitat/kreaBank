@@ -10,6 +10,40 @@ function kreabankStatementListStatusOptions()
 		'skipped'=>'KreaBankSkipped', 'duplicate'=>'KreaBankDuplicate');
 }
 
+/** Shared displayed link state; callers supply only an owned statement reference. */
+function kreabankStatementListStatusSql($referenceExpression = 'h.statement_ref')
+{
+	return "CASE WHEN h.opening_reconciled=1 THEN 'reconciled' WHEN COALESCE(h.group_id,0)>0 THEN CASE WHEN h.group_valid=1 AND h.status=2 THEN 'reconciled' ELSE 'review' END WHEN h.status=2 OR h.expected_native_id>0 THEN CASE"
+			. " WHEN h.native_id IS NULL OR h.native_id=0 OR COALESCE(h.currency,'')<>COALESCE(h.native_currency,'')"
+			. " OR ABS(h.amount-h.native_amount)>0.01 OR (h.status=2 AND (COALESCE(h.rappro,0)<>1 OR COALESCE(h.num_releve,'')<>COALESCE(" . $referenceExpression . ",''))) THEN 'review'"
+			. " WHEN h.rappro=1 THEN 'reconciled' ELSE 'registered' END WHEN h.status=3 THEN 'skipped' ELSE 'pending' END";
+}
+
+/** Count statuses after balance calculation, retaining every filter except status. */
+function kreabankStatementListStatusCountsSql($db, $source, $filters)
+{
+	$filters['status'] = '';
+	$columns = array('COUNT(*) total');
+	foreach (kreabankStatementListStatusOptions() as $status=>$label) {
+		$predicate = $status === 'duplicate' ? 's.is_duplicate>0' : "s.list_status='" . $status . "'";
+		$columns[] = 'COALESCE(SUM(CASE WHEN ' . $predicate . ' THEN 1 ELSE 0 END),0) ' . $status;
+	}
+	return 'SELECT ' . implode(',', $columns) . ' FROM (SELECT ' . kreabankStatementListStatusSql()
+		. ' list_status,h.is_duplicate FROM ' . $source . kreabankStatementListWhere($db, $filters) . ') s';
+}
+
+/** Preserve ordinary navigation; historical exception states remain visible when used. */
+function kreabankStatementListStatusTabs($counts, $selected = '')
+{
+	$tabs = array();
+	foreach (array_merge(kreabankStatementListStatusOptions(), array(''=>'All')) as $status=>$label) {
+		if (in_array($status, array('', 'pending', 'reconciled'), true) || $status === $selected || ($counts[$status] ?? 0) > 0) {
+			$tabs[$status] = $label;
+		}
+	}
+	return $tabs;
+}
+
 /** Reverse the original within-day sequence with the chosen date direction. */
 function kreabankStatementListOrder($order, $expression)
 {
@@ -20,7 +54,7 @@ function kreabankStatementListOrder($order, $expression)
 }
 
 /** Normalize only read-only list state; native search/reset buttons start at page one. */
-function kreabankStatementListState($request, $defaultLimit)
+function kreabankStatementListState($request, $defaultLimit, $statusTabs = false)
 {
 	$filters = array();
 	foreach (array('operation_from','operation_to','value_from','value_to','description','debit','credit','running_balance','currency','bank_account_ref','statement_ref','status') as $field) {
@@ -32,7 +66,11 @@ function kreabankStatementListState($request, $defaultLimit)
 		return false;
 	};
 	$clear = $has(array('button_removefilter','button_removefilter_x','button_removefilter.x'));
-	if ($clear) { $filters = array_fill_keys(array_keys($filters), ''); }
+	if ($clear) {
+		$status = $filters['status'];
+		$filters = array_fill_keys(array_keys($filters), '');
+		if ($statusTabs && isset(kreabankStatementListStatusOptions()[$status])) { $filters['status'] = $status; }
+	}
 	$page = isset($request['pageplusone']) ? (int) $request['pageplusone'] - 1 : (int) ($request['page'] ?? 0);
 	$jump = isset($request['pageplusone'], $request['pageplusoneold']) && (int) $request['pageplusone'] !== (int) $request['pageplusoneold'];
 	if ($clear || (!$jump && $has(array('button_search','button_search_x','button_search.x')))) { $page = 0; }
@@ -82,10 +120,7 @@ function kreabankStatementListWhere($db, $filters)
 	elseif ($status !== '') {
 		if (!isset(kreabankStatementListStatusOptions()[$status])) { return $where . ' AND 1=0'; }
 		// Mirror kreabankIntegrationLineState(), including missing/changed native evidence.
-		$state = "CASE WHEN h.status=2 OR h.expected_native_id>0 THEN CASE"
-			. " WHEN h.native_id IS NULL OR h.native_id=0 OR COALESCE(h.currency,'')<>COALESCE(h.native_currency,'')"
-			. " OR ABS(h.amount-h.native_amount)>0.01 OR (h.status=2 AND (COALESCE(h.rappro,0)<>1 OR COALESCE(h.num_releve,'')<>COALESCE(h.statement_ref,''))) THEN 'review'"
-			. " WHEN h.rappro=1 THEN 'reconciled' ELSE 'registered' END WHEN h.status=3 THEN 'skipped' ELSE 'pending' END";
+		$state = kreabankStatementListStatusSql();
 		$where .= ' AND (' . $state . ")='" . $status . "'";
 	}
 	return $where;

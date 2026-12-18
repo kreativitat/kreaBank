@@ -29,6 +29,9 @@ class ActionsKreaBank extends CommonHookActions
 	/** @var string */
 	public $resprints = '';
 
+	/** @var int Native movement awaiting the ordinary delete confirmation. */
+	private $movementDeleteRowId = 0;
+
 	/**
 	 * Constructor.
 	 *
@@ -45,52 +48,122 @@ class ActionsKreaBank extends CommonHookActions
 		return 0;
 	}
 
-	/** Keep account navigation and the reconciliation shortcut in the native bank menu. */
+	/** Simplify workspace links without changing native routes or other menu permissions. */
 	public function menuLeftMenuItems($parameters, &$menuitems, &$action, $hookmanager)
 	{
-		global $langs, $user;
+		global $user, $langs;
 		$this->results = array();
-		if (($parameters['mainmenu'] ?? '') !== 'bank' || !is_array($menuitems) || !$user->hasRight('banque', 'lire')) {
+		if (($parameters['mainmenu'] ?? '') !== 'bank' || !is_array($menuitems) || !empty($user->socid)
+			|| !$user->hasRight('banque', 'lire') || !$user->hasRight('kreabank', 'reconciliation', 'read')) {
 			return 0;
 		}
-		$langs->load('kreabank@kreabank');
-		$changed = false;
-		$accountListIndex = null;
-		$hasReconcile = false;
-		foreach ($menuitems as $index => &$item) {
-			if (parse_url($item['url'] ?? '', PHP_URL_PATH) === '/custom/kreabank/reconcile.php') {
-				$hasReconcile = true;
+		$visible = array();
+		foreach ($menuitems as $item) {
+			$path = parse_url($item['url'] ?? '', PHP_URL_PATH);
+			if ($path === '/custom/kreabank/reconciliationlist.php' || ((int) ($item['level'] ?? 0) === 1
+				&& in_array($path, array('/compta/bank/list.php', '/custom/kreabank/reconcile.php'), true))) {
+				continue;
 			}
-			if ((int) ($item['level'] ?? 0) === 1 && parse_url($item['url'] ?? '', PHP_URL_PATH) === '/compta/bank/list.php') {
-				$item['titre'] = $langs->trans('KreaBankAccountList');
-				$accountListIndex = $index;
-				$changed = true;
+			$visible[] = $item;
+		}
+		$bankIndex = null;
+		foreach ($visible as $index => $item) {
+			if ((int) ($item['level'] ?? 0) === 0 && parse_url($item['url'] ?? '', PHP_URL_PATH) === '/compta/bank/list.php') {
+				$bankIndex = $index;
+				break;
 			}
 		}
-		unset($item);
-		if ($accountListIndex !== null && !$hasReconcile && empty($user->socid) && $user->hasRight('kreabank', 'reconciliation', 'read')) {
-			// Insert after account children so the shortcut cannot become their parent.
-			$insertIndex = $accountListIndex + 1;
-			while (isset($menuitems[$insertIndex]) && (int) ($menuitems[$insertIndex]['level'] ?? 0) > 1) {
-				$insertIndex++;
+		if ($bankIndex !== null) {
+			$movementIndex = null;
+			$newAccountIndex = null;
+			for ($index = $bankIndex + 1; isset($visible[$index]) && (int) ($visible[$index]['level'] ?? 0) > 0; $index++) {
+				$item = $visible[$index];
+				if ((int) ($item['level'] ?? 0) !== 1) { continue; }
+				$path = parse_url($item['url'] ?? '', PHP_URL_PATH);
+				$query = array();
+				parse_str(html_entity_decode((string) (parse_url($item['url'] ?? '', PHP_URL_QUERY) ?? ''), ENT_QUOTES, 'UTF-8'), $query);
+				if ($path === '/compta/bank/card.php' && ($query['action'] ?? '') === 'create') { $newAccountIndex = $index; }
+				if ($movementIndex === null && $path === '/compta/bank/bankentries_list.php' && empty($query['action'])) { $movementIndex = $index; }
 			}
-			require_once DOL_DOCUMENT_ROOT . '/core/class/menu.class.php';
-			$shortcut = new Menu();
-			// Native block closing uses adjacent array keys, so retain the siblings' sort position.
-			$shortcut->add('/custom/kreabank/reconcile.php?mainmenu=bank&leftmenu=kreabank_reconcile', $langs->trans('KreaBankReconcile'), 1, 1, '', 'bank', 'kreabank_reconcile', (int) ($menuitems[$accountListIndex]['position'] ?? 0));
-			array_splice($menuitems, $insertIndex, 0, $shortcut->liste);
+			if ($movementIndex !== null) {
+				$langs->load('kreabank@kreabank');
+				$visible[$movementIndex]['titre'] = $langs->trans('KreaBankNavMovements');
+				if ($newAccountIndex !== null) {
+					// Move the native entry with its children, without changing its URL or rights.
+					$end = $movementIndex + 1;
+					while (isset($visible[$end]) && (int) ($visible[$end]['level'] ?? 0) > 1) { $end++; }
+					$movementBlock = array_splice($visible, $movementIndex, $end - $movementIndex);
+					if ($newAccountIndex > $movementIndex) { $newAccountIndex -= count($movementBlock); }
+					$movementBlock[0]['position'] = (int) ($visible[$newAccountIndex]['position'] ?? 0);
+					$insert = $newAccountIndex + 1;
+					while (isset($visible[$insert]) && (int) ($visible[$insert]['level'] ?? 0) > 1) { $insert++; }
+					array_splice($visible, $insert, 0, $movementBlock);
+				}
+			}
+			$reports = array();
+			$ordinary = array();
+			foreach ($visible as $item) {
+				if (parse_url($item['url'] ?? '', PHP_URL_PATH) === '/custom/kreatax/bankreconciliation.php') {
+					$item['level'] = 1;
+					$reports[] = $item;
+				} else {
+					$ordinary[] = $item;
+				}
+			}
+			if ($reports) {
+				// Keep physical order aligned with native sibling sorting: its block closing
+				// checks the next integer key even after sorting with preserved keys.
+				foreach ($ordinary as $index => $item) {
+					if ((int) ($item['level'] ?? 0) === 0 && parse_url($item['url'] ?? '', PHP_URL_PATH) === '/compta/bank/list.php') {
+						$insert = $index + 1;
+						while (isset($ordinary[$insert]) && (int) ($ordinary[$insert]['level'] ?? 0) > 0) { $insert++; }
+						$position = null;
+						for ($sibling = $index + 1; isset($ordinary[$sibling]) && (int) ($ordinary[$sibling]['level'] ?? 0) > 0; $sibling++) {
+							$query = array();
+							parse_str(html_entity_decode((string) (parse_url($ordinary[$sibling]['url'] ?? '', PHP_URL_QUERY) ?? ''), ENT_QUOTES, 'UTF-8'), $query);
+							if ((int) ($ordinary[$sibling]['level'] ?? 0) === 1
+								&& parse_url($ordinary[$sibling]['url'] ?? '', PHP_URL_PATH) === '/compta/bank/bankentries_list.php' && empty($query['action'])) {
+								$position = (int) ($ordinary[$sibling]['position'] ?? 0);
+								$insert = $sibling + 1;
+								while (isset($ordinary[$insert]) && (int) ($ordinary[$insert]['level'] ?? 0) > 1) { $insert++; }
+								break;
+							}
+						}
+						if ($position !== null) {
+							foreach ($reports as &$report) { $report['position'] = $position; }
+							unset($report);
+						}
+						array_splice($ordinary, $insert, 0, $reports);
+						break;
+					}
+				}
+				$visible = $ordinary;
+			}
 		}
-		if (!$changed) {
+		if ($visible === array_values($menuitems)) {
 			return 0;
 		}
-		$this->results = $menuitems;
+		// Native rendering uses adjacent integer keys to determine menu block boundaries.
+		$menuitems = $visible;
+		$this->results = $visible;
 		return 1;
+	}
+
+	/** Scoped native lists identify their fixed account in the shared header. */
+	public function completeArrayFields($parameters, &$object, &$action, $hookmanager)
+	{
+		if ($this->bankingContextAllowed() && basename($_SERVER['PHP_SELF'] ?? '') === 'bankentries_list.php'
+			&& $this->nativeAccountId('bankentries_list.php') > 0) {
+			// Remove the field itself: saved native column preferences can override checked=0.
+			unset($parameters['arrayfields']['ba.ref']);
+		}
+		return 0;
 	}
 
 	/** Apply the explicit matched-movements view before native pagination/counting. */
 	public function printFieldListWhere($parameters, &$object, &$action, $hookmanager)
 	{
-		global $user, $conf, $param;
+		global $user, $conf, $param, $search_type, $search_accountancy_code;
 		$this->resprints = '';
 		if (!$this->bankingContextAllowed()) {
 			return 0;
@@ -100,6 +173,13 @@ class ActionsKreaBank extends CommonHookActions
 		if ($page === 'list.php') {
 			$this->resprints = ' AND b.entity=' . (int) $conf->entity;
 		} elseif ($page === 'bankentries_list.php') {
+			$param = str_replace('$&search_fk_bordereau=', '&search_fk_bordereau=', (string) $param);
+			// Native links omit the accounting filter and use an unread payment-type alias.
+			foreach (array('search_type' => $search_type, 'search_accountancy_code' => $search_accountancy_code) as $name => $value) {
+				if (isset($value) && $value !== '' && strpos((string) $param, '&' . $name . '=') === false) {
+					$param .= '&' . $name . '=' . urlencode($value);
+				}
+			}
 			$this->resprints = ' AND ba.entity=' . (int) $conf->entity;
 			if (GETPOSTISSET('account_context')) {
 				$accountId = max(0, GETPOSTINT('account_context'));
@@ -157,6 +237,81 @@ class ActionsKreaBank extends CommonHookActions
 				$action = ''; // Native transfer.php does not gate its write block on the hook result.
 				return -1;
 			}
+			// A leg that repeats an existing movement would double-count the ledger: review first.
+			if (isModEnabled('kreabank')) {
+				require_once __DIR__ . '/KreaBankTransferGuard.class.php';
+				require_once __DIR__ . '/KreaBankReconciliationLock.class.php';
+				$transfers = array();
+				for ($i = 1; $i < 20; $i++) {
+					$from = GETPOSTINT($i . '_account_from'); $to = GETPOSTINT($i . '_account_to');
+					$amount = (string) price2num(GETPOST($i . '_amount', 'alpha'), 'MT', 2);
+					if ((float) $amount < 0) {
+						$langs->load('errors');
+						$this->error = $langs->trans('AmountMustBePositive');
+						$action = '';
+						return -1;
+					}
+					if ($from <= 0 || $to <= 0 || (float) $amount <= 0) { continue; }
+					$transfers[] = array('from' => $from, 'to' => $to, 'amount' => $amount,
+						'amount_to' => (string) price2num(GETPOST($i . '_amountto', 'alpha'), 'MT', 2),
+						'date' => (int) dol_mktime(12, 0, 0, GETPOSTINT($i . '_month'), GETPOSTINT($i . '_day'), GETPOSTINT($i . '_year'), 'gmt'));
+					if ((float) $transfers[count($transfers) - 1]['amount_to'] <= 0) { $transfers[count($transfers) - 1]['amount_to'] = ''; }
+				}
+				try {
+					$ownerEntities = array();
+					if ($transfers) {
+						$accounts = $this->nativeTransferAccounts($transfers);
+						$ownerEntities = array_values(array_unique(array_map(static function ($account) { return (int) $account['entity']; }, $accounts)));
+						$lockEntities = array_unique(array_merge(array((int) $conf->entity), $ownerEntities));
+						sort($lockEntities, SORT_NUMERIC);
+						// Shared native accounts retain their owners' exclusion windows too.
+						foreach ($lockEntities as $owner) {
+							$transferLock = new KreaBankReconciliationLock($this->db, $owner);
+							$transferLock->acquire();
+							$transferLock->holdUntilShutdown();
+						}
+						if ($accounts !== $this->nativeTransferAccounts($transfers)) {
+							throw new RuntimeException('Native transfer account scope changed');
+						}
+						foreach ($transfers as &$transfer) {
+							// Native transfer.php ignores amountto for equal account currencies.
+							if ($accounts[$transfer['from']]['currency_code'] === $accounts[$transfer['to']]['currency_code']) { $transfer['amount_to'] = ''; }
+						}
+						unset($transfer);
+					}
+					$guard = new KreaBankTransferGuard($this->db, $conf->entity);
+					$existing = array();
+					foreach ($ownerEntities as $owner) {
+						$ownerGuard = new KreaBankTransferGuard($this->db, $owner);
+						$existing = array_values(array_unique(array_merge($existing, $ownerGuard->existingMovements($transfers, getDolGlobalInt('KREABANK_AUTOMATCH_DATE_TOLERANCE', 3)))));
+						sort($existing, SORT_NUMERIC);
+						$existing = array_slice($existing, 0, 101);
+						if (count($existing) > 100) { break; }
+					}
+				} catch (Throwable $e) {
+					dol_syslog('KreaBank transfer duplicate review unavailable: ' . $e->getMessage(), LOG_WARNING);
+					$langs->load('kreabank@kreabank');
+					$this->error = $langs->trans('KreaBankTransferReviewUnavailable');
+					$action = '';
+					return -1;
+				}
+				if ($existing) {
+					$store = (isset($_SESSION['kreabank_transfer_confirm']) && is_array($_SESSION['kreabank_transfer_confirm'])) ? $_SESSION['kreabank_transfer_confirm'] : array();
+					$confirmed = count($existing) <= 100
+						&& KreaBankTransferGuard::consumeConfirmation($store, $guard->confirmationKey($user->id, $transfers, $existing), time());
+					$_SESSION['kreabank_transfer_confirm'] = $store;
+					if (!$confirmed) {
+						$langs->load('kreabank@kreabank');
+						$this->error = $langs->trans(count($existing) > 100 ? 'KreaBankTransferExistingIncomplete' : 'KreaBankTransferExistingBlocked', '#' . implode(', #', array_slice($existing, 0, 20)));
+						$action = '';
+						return -1;
+					}
+					try { $audited = $guard->auditOverride($user->id, $transfers, $existing); } catch (Throwable $e) { $audited = false; }
+					if (!$audited) {
+						dol_syslog('KreaBank could not audit a confirmed transfer with existing movements ' . implode(',', $existing), LOG_WARNING);
+					}
+				}
+			}
 		}
 		if (!$this->bankingContextAllowed()) {
 			return 0;
@@ -169,18 +324,45 @@ class ActionsKreaBank extends CommonHookActions
 			header('Location: ' . kreabankWorkspaceUrl('accounts'));
 			exit;
 		}
-		if ($page === 'bankentries_list.php' && GETPOSTISSET('account_context')) {
+		$accountId = $this->nativeAccountId($page);
+		if ($page === 'bankentries_list.php') {
 			foreach (array('account', 'id', 'search_account') as $field) {
-				if (GETPOSTINT($field) > 0 && GETPOSTINT($field) !== GETPOSTINT('account_context')) {
+				if (GETPOSTINT($field) > 0 && GETPOSTINT($field) !== $accountId) {
 					kreabankNavigationAccount(GETPOSTINT($field));
 				}
 			}
 		}
-		$accountId = $this->nativeAccountId($page);
 		if ($accountId > 0) {
 			kreabankNavigationAccount($accountId);
 		}
+		if ($page === 'bankentries_list.php' && $action === 'delete' && GETPOSTINT('rowid') > 0
+			&& $user->hasRight('banque', 'modifier')) {
+			// Render the native dialog with list state; confirm_delete still executes in core.
+			$this->movementDeleteRowId = GETPOSTINT('rowid');
+			$action = '';
+		}
 		return 0;
+	}
+
+	/** Match the native transfer selector's open/shared account scope before reading owner data. */
+	private function nativeTransferAccounts(array $transfers)
+	{
+		$scope = array();
+		foreach (explode(',', (string) getEntity('bank_account')) as $entity) {
+			$entity = trim($entity);
+			if (!ctype_digit($entity) || (int) $entity <= 0) { throw new RuntimeException('Native bank account scope is invalid'); }
+			$scope[] = (int) $entity;
+		}
+		$ids = array();
+		foreach ($transfers as $transfer) { $ids[] = (int) $transfer['from']; $ids[] = (int) $transfer['to']; }
+		$ids = array_values(array_unique($ids)); sort($ids, SORT_NUMERIC);
+		$result = $this->db->query('SELECT rowid,entity,currency_code FROM ' . $this->db->prefix() . 'bank_account WHERE entity IN (' . implode(',', array_unique($scope))
+			. ') AND clos=0 AND rowid IN (' . implode(',', $ids) . ') ORDER BY rowid');
+		if (!$result) { throw new RuntimeException('Cannot validate native transfer accounts'); }
+		$accounts = array();
+		while ($row = $this->db->fetch_object($result)) { $accounts[(int) $row->rowid] = (array) $row; }
+		if (count($accounts) !== count($ids)) { throw new RuntimeException('Native transfer accounts are outside the selector scope'); }
+		return $accounts;
 	}
 
 	private function bankingContextAllowed()
@@ -194,6 +376,10 @@ class ActionsKreaBank extends CommonHookActions
 	private function nativeAccountId($page)
 	{
 		global $db, $conf;
+		// Native creation uses ref for the new account, not an existing workspace account.
+		if ($page === 'card.php' && in_array(GETPOST('action', 'aZ09'), array('create', 'add'), true)) {
+			return 0;
+		}
 		if ($page === 'line.php') {
 			$id = GETPOSTINT('rowid');
 			$r = $db->query('SELECT b.fk_account FROM ' . $db->prefix() . 'bank b JOIN ' . $db->prefix() . 'bank_account ba ON ba.rowid=b.fk_account WHERE b.rowid=' . $id . ' AND ba.entity=' . (int) $conf->entity);
@@ -206,7 +392,8 @@ class ActionsKreaBank extends CommonHookActions
 		if ($page === 'bankentries_list.php' && GETPOSTISSET('account_context')) {
 			return max(0, GETPOSTINT('account_context'));
 		}
-		$id = GETPOSTINT('account') ?: (GETPOSTINT('id') ?: GETPOSTINT('search_account'));
+		// Native id/ref fix the workspace account; account/search_account only filter the global list.
+		$id = $page === 'bankentries_list.php' ? GETPOSTINT('id') : (GETPOSTINT('account') ?: (GETPOSTINT('id') ?: GETPOSTINT('search_account')));
 		$ref = GETPOST('ref','alpha');
 		if (!$id && $ref !== '') {
 			$r = $db->query('SELECT rowid FROM ' . $db->prefix() . 'bank_account WHERE entity=' . (int) $conf->entity . " AND ref='" . $db->escape($ref) . "'");
@@ -222,10 +409,28 @@ class ActionsKreaBank extends CommonHookActions
 	/** Replace the duplicate native navigation with the same single banking header. */
 	public function printCommonFooter($parameters, &$object, &$action, $hookmanager)
 	{
+		global $user, $conf, $langs, $form, $param, $sortfield, $sortorder;
 		$this->resprints = '';
-		// Standalone native creation and transfer forms do not use workspace navigation.
+		// Standalone forms retain native navigation and execution.
 		$page = basename($_SERVER['PHP_SELF'] ?? '');
-		if ($page === 'transfer.php' || ($page === 'card.php' && ($action === 'create' || GETPOST('action', 'aZ09') === 'create'))) {
+		if ($page === 'transfer.php') {
+			if ($this->bankingContextAllowed()) {
+				require_once __DIR__ . '/../lib/kreabank_transfer.lib.php';
+				$descriptions = array();
+				$descriptionError = '';
+				try {
+					$descriptions = kreabankTransferDescriptions($this->db, $user, $conf->entity);
+				} catch (Throwable $e) {
+					$langs->load('kreabank@kreabank');
+					$descriptionError = $langs->transnoentities('KreaBankTransferDescriptionsUnavailable');
+					dol_syslog('KreaBank transfer description history lookup failed', LOG_WARNING);
+				}
+				$this->resprints = kreabankTransferAssets($descriptions, $descriptionError);
+			}
+			return 0;
+		}
+		if ($page === 'card.php' && (in_array($action, array('create', 'add'), true)
+			|| in_array(GETPOST('action', 'aZ09'), array('create', 'add'), true))) {
 			return 0;
 		}
 		if (!$this->bankingContextAllowed()) {
@@ -246,12 +451,16 @@ class ActionsKreaBank extends CommonHookActions
 		if ($page === 'releve.php' && GETPOST('num','alphanohtml') === '' && !GETPOSTINT('native_statements')) {
 			$redirect = 'window.location.replace(' . json_encode(kreabankStatementUrl($accountId), JSON_HEX_TAG|JSON_HEX_AMP) . ');';
 		}
-		$html = kreabankBankingHeader($view,$account);
-		if ($page === 'bankentries_list.php' && $view === 'movements' && $accountId > 0) {
-			$html .= kreabankMovementBalances($accountId);
-		}
+		// The native movement list owns its filters; other bank views retain theirs.
+		$html = kreabankBankingHeader($view, $account, $page !== 'bankentries_list.php' || $view !== 'movements');
+		$ordinaryMovements = $page === 'bankentries_list.php' && $accountId > 0 && $action === '' && GETPOST('action', 'aZ09') === '';
 		$this->resprints = '<div id="kreabank-native-context">' . $html . '</div><script nonce="' . dol_escape_htmltag(getNonce()) . '">'
-			. '(function(){document.body.classList.add("kb-native-bank");var panel=document.getElementById("kreabank-native-context"),target=document.getElementById("id-right");if(panel&&target){target.insertBefore(panel,target.firstChild);}' . $redirect . '})();</script>';
+			. '(function(){document.body.classList.add("kb-native-bank"' . ($ordinaryMovements ? ',"kb-native-movements"' : '') . ');var panel=document.getElementById("kreabank-native-context"),target=document.getElementById("id-right");if(panel&&target){target.insertBefore(panel,target.firstChild);}' . $redirect . '})();</script>';
+		if ($page === 'bankentries_list.php' && $this->movementDeleteRowId > 0 && $user->hasRight('banque', 'modifier')) {
+			require_once __DIR__ . '/../lib/kreabank_movement_list.lib.php';
+			$url = kreabankMovementDeleteUrl((string) $param, GETPOSTINT('page'), (string) $sortfield, (string) $sortorder, $this->movementDeleteRowId);
+			$this->resprints .= $form->formconfirm($url, $langs->trans('DeleteTransaction'), $langs->trans('ConfirmDeleteTransaction'), 'confirm_delete', null, '', 1);
+		}
 		return 0;
 	}
 

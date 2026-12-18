@@ -167,12 +167,13 @@ if (!$mlRuntimeSupported) {
 	$item->helpText .= ' ' . $langs->trans('KreaBankMlRequiresPhp8Help', PHP_VERSION);
 }
 
-$item = $formSetup->newItem('KREABANK_BATCH_ML_CLASSIFIER')->setAsSelect(array(
-	'knn' => 'KNN',
-	'naive_bayes' => 'Naive Bayes',
-	'decision_tree' => 'Decision Tree',
-	'random_forest' => 'Random Forest',
-));
+$classifierLabels = array(
+	'knn' => $langs->transnoentities('KreaBankClassifierKnn'),
+	'naive_bayes' => $langs->transnoentities('KreaBankClassifierNaiveBayes'),
+	'decision_tree' => $langs->transnoentities('KreaBankClassifierDecisionTree'),
+	'random_forest' => $langs->transnoentities('KreaBankClassifierRandomForest'),
+);
+$item = $formSetup->newItem('KREABANK_BATCH_ML_CLASSIFIER')->setAsSelect($classifierLabels);
 $item->helpText = $langs->trans('KreaBankBatchMlClassifierHelp');
 
 $item = $formSetup->newItem('KREABANK_BATCH_ML_AUTO_THRESHOLD');
@@ -227,19 +228,46 @@ $item = $formSetup->newItem('KREABANK_BULKMATCH_SCAN_CACHE_TTL');
 $item->fieldAttr['type'] = 'number';
 $item->fieldAttr['min'] = '30';
 $item->fieldAttr['max'] = '3600';
-$item->helpText = $langs->trans('KreaBankBulkScanCacheTtlHelp');
+$item->helpText = $langs->trans('KreaBankBulkScanCacheHelp');
 
 $item = $formSetup->newItem('KREABANK_BULKMATCH_SCAN_CHUNK_SIZE');
 $item->fieldAttr['type'] = 'number';
 $item->fieldAttr['min'] = '20';
 $item->fieldAttr['max'] = '2000';
-$item->helpText = $langs->trans('KreaBankBulkScanChunkSizeHelp');
+$item->helpText = $langs->trans('KreaBankBulkScanChunkHelp');
 
 $item = $formSetup->newItem('KREABANK_BULKMATCH_SCAN_REQUEST_BUDGET_MS');
 $item->fieldAttr['type'] = 'number';
 $item->fieldAttr['min'] = '200';
 $item->fieldAttr['max'] = '10000';
-$item->helpText = $langs->trans('KreaBankBulkScanRequestBudgetHelp');
+$item->helpText = $langs->trans('KreaBankBulkScanBudgetHelp');
+
+$formSetup->newItem('KreaBankWriteOffTitle')->setAsTitle();
+$writeOffSettingNames = array('KREABANK_WRITEOFF_ENABLED', 'KREABANK_WRITEOFF_MAX_ABS', 'KREABANK_WRITEOFF_MAX_PERCENT',
+	'KREABANK_WRITEOFF_ACCOUNT_BANK_FEE', 'KREABANK_WRITEOFF_ACCOUNT_ROUNDING', 'KREABANK_WRITEOFF_ACCOUNT_DISCOUNT_GRANTED', 'KREABANK_WRITEOFF_ACCOUNT_DISCOUNT_RECEIVED');
+$writeOffLocalValues = array();
+$writeOffSettingResult = $db->query('SELECT name,value FROM ' . MAIN_DB_PREFIX . 'const WHERE entity=' . (int) $conf->entity
+	. " AND name IN ('" . implode("','", $writeOffSettingNames) . "')");
+if ($writeOffSettingResult) {
+	while ($setting = $db->fetch_object($writeOffSettingResult)) { $writeOffLocalValues[$setting->name] = $setting->value; }
+}
+// Native setup normally displays inherited globals; these settings are explicitly company-local.
+foreach ($writeOffSettingNames as $name) { $conf->global->$name = $writeOffLocalValues[$name] ?? ''; }
+$item = $formSetup->newItem('KREABANK_WRITEOFF_ENABLED')->setAsYesNo();
+$item->helpText = $langs->trans('KreaBankWriteOffSetupHelp');
+$item = $formSetup->newItem('KREABANK_WRITEOFF_MAX_ABS');
+$item->fieldAttr['type'] = 'number'; $item->fieldAttr['step'] = '0.01'; $item->fieldAttr['min'] = '0.01';
+$item = $formSetup->newItem('KREABANK_WRITEOFF_MAX_PERCENT');
+$item->fieldAttr['type'] = 'number'; $item->fieldAttr['step'] = '0.01'; $item->fieldAttr['min'] = '0.01'; $item->fieldAttr['max'] = '100';
+$writeOffAccounts = array(''=>'—');
+$writeOffAccountResult = $db->query('SELECT account_number,label FROM ' . MAIN_DB_PREFIX . 'accounting_account WHERE entity=' . (int) $conf->entity . ' AND active=1 ORDER BY account_number');
+if ($writeOffAccountResult) {
+	while ($account = $db->fetch_object($writeOffAccountResult)) { $writeOffAccounts[$account->account_number] = $account->account_number . ' — ' . $account->label; }
+}
+$formSetup->newItem('KREABANK_WRITEOFF_ACCOUNT_BANK_FEE')->setAsSelect($writeOffAccounts);
+$formSetup->newItem('KREABANK_WRITEOFF_ACCOUNT_ROUNDING')->setAsSelect($writeOffAccounts);
+$formSetup->newItem('KREABANK_WRITEOFF_ACCOUNT_DISCOUNT_GRANTED')->setAsSelect($writeOffAccounts);
+$formSetup->newItem('KREABANK_WRITEOFF_ACCOUNT_DISCOUNT_RECEIVED')->setAsSelect($writeOffAccounts);
 
 $formSetup->newItem('KreaBankImportTitle')->setAsTitle();
 $formSetup->newItem('KREABANK_DEFAULT_IMPORT_DELIMITER')->setAsSelect(array(
@@ -280,7 +308,7 @@ if ($action === 'purge_audit_retention' && $_SERVER['REQUEST_METHOD'] === 'POST'
 	}
 	try {
 		$deletedRows = (int) $service->purgeAuditRowsOlderThanRetention();
-		setEventMessages($langs->trans('KreaBankAuditPurgeCompleted', $deletedRows), null, 'mesgs');
+		setEventMessages($langs->trans('KreaBankAuditPurgeDone', $deletedRows), null, 'mesgs');
 	} catch (Exception $e) {
 		setEventMessages($langs->trans('KreaBankAuditPurgeFailed', $e->getMessage()), null, 'errors');
 	}
@@ -291,20 +319,6 @@ include DOL_DOCUMENT_ROOT . '/core/actions_setmoduleoptions.inc.php';
 $auditRetentionDiagnostics = $service->getAuditRetentionDiagnostics();
 $integrityDiagnostics = $service->getReferentialIntegrityDiagnostics();
 $batchMlValidationReport = $service->getBatchMlValidationReport();
-
-$batchMlStatusLabels = array(
-	'disabled' => $langs->trans('KreaBankMlStatusDisabled'),
-	'disabled_by_setup_or_dependency' => $langs->trans('KreaBankMlStatusDisabledBySetupOrDependency'),
-	'model_not_ready' => $langs->trans('KreaBankMlStatusModelNotReady'),
-	'class_coverage_insufficient' => $langs->trans('KreaBankMlStatusClassCoverageInsufficient'),
-	'holdout_split_failed' => $langs->trans('KreaBankMlStatusHoldoutSplitFailed'),
-	'classifier_unavailable' => $langs->trans('KreaBankMlStatusClassifierUnavailable'),
-	'validation_train_failed' => $langs->trans('KreaBankMlStatusValidationTrainFailed'),
-	'validation_no_predictions' => $langs->trans('KreaBankMlStatusValidationNoPredictions'),
-	'ok' => $langs->trans('KreaBankMlStatusOk'),
-	'validation_prediction_failed' => $langs->trans('KreaBankMlStatusPredictionFailed'),
-);
-$batchMlStatus = (string) $batchMlValidationReport['status'];
 
 $form = new Form($db);
 $title = 'KreaBankSetup';
@@ -323,45 +337,55 @@ if (!$mlRuntimeSupported) {
 }
 print $formSetup->generateOutput(true);
 
+$batchMlStatusKeys = array(
+	'disabled_by_setup_or_dependency' => 'KreaBankMlStatusDisabled',
+	'model_not_ready' => 'KreaBankMlStatusNotReady',
+	'class_coverage_insufficient' => 'KreaBankMlStatusCoverage',
+	'classifier_unavailable' => 'KreaBankMlStatusUnavailable',
+	'validation_train_failed' => 'KreaBankMlStatusTrainingFailed',
+	'validation_prediction_failed' => 'KreaBankMlStatusPredictionFailed',
+	'ok' => 'KreaBankDiagnosticOk',
+);
+
 print '<br><div class="fichecenter">';
 print '<table class="noborder centpercent">';
-print '<tr class="liste_titre"><th colspan="2">' . $langs->trans('KreaBankBatchMlValidation') . '</th></tr>';
-print '<tr><td class="titlefield">' . $langs->trans('KreaBankClassifier') . '</td><td>' . dol_escape_htmltag((string) $batchMlValidationReport['classifier']) . '</td></tr>';
-print '<tr><td class="titlefield">' . $langs->trans('KreaBankSampleCount') . '</td><td>' . ((int) $batchMlValidationReport['sample_count']) . '</td></tr>';
-print '<tr><td class="titlefield">' . $langs->trans('KreaBankTrainTestSplit') . '</td><td>' . ((int) $batchMlValidationReport['train_count']) . ' / ' . ((int) $batchMlValidationReport['test_count']) . '</td></tr>';
-print '<tr><td class="titlefield">' . $langs->trans('KreaBankValidationMetrics') . '</td><td>' . kreabankPrice((float) $batchMlValidationReport['accuracy_pct']) . '% / ' . kreabankPrice((float) $batchMlValidationReport['precision_pct']) . '% / ' . kreabankPrice((float) $batchMlValidationReport['recall_pct']) . '%</td></tr>';
-print '<tr><td class="titlefield">' . $langs->trans('KreaBankConfusionMatrix') . '</td><td>' . ((int) $batchMlValidationReport['confusion']['tp']) . ' / ' . ((int) $batchMlValidationReport['confusion']['fp']) . ' / ' . ((int) $batchMlValidationReport['confusion']['tn']) . ' / ' . ((int) $batchMlValidationReport['confusion']['fn']) . '</td></tr>';
-print '<tr><td class="titlefield">' . $langs->trans('KreaBankValidationAdvancedMetrics') . '</td><td>' . kreabankPrice($batchMlValidationReport['f1_pct']) . '% / ' . kreabankPrice($batchMlValidationReport['balanced_accuracy_pct']) . '% / ' . kreabankPrice($batchMlValidationReport['baseline_accuracy_pct']) . '%</td></tr>';
-print '<tr><td class="titlefield">' . $langs->trans('KreaBankValidationExcludedSamples') . '</td><td>' . ((int) $batchMlValidationReport['legacy_sample_count']) . ' / ' . ((int) $batchMlValidationReport['invalid_sample_count']) . ' / ' . ((int) $batchMlValidationReport['duplicate_train_count']) . '</td></tr>';
-print '<tr><td class="titlefield">' . $langs->trans('KreaBankValidationPredictionCounts') . '</td><td>' . ((int) $batchMlValidationReport['evaluated_count']) . ' / ' . ((int) $batchMlValidationReport['prediction_errors']) . '</td></tr>';
-print '<tr><td class="titlefield">' . $langs->trans('KreaBankStatus') . '</td><td>' . dol_escape_htmltag(isset($batchMlStatusLabels[$batchMlStatus]) ? $batchMlStatusLabels[$batchMlStatus] : $batchMlStatus) . '</td></tr>';
+print '<tr class="liste_titre"><th colspan="2">' . $langs->trans('KreaBankMlValidationTitle') . '</th></tr>';
+print '<tr><td class="titlefield">' . $langs->trans('KreaBankSetupClassifier') . '</td><td>' . dol_escape_htmltag($classifierLabels[$batchMlValidationReport['classifier']] ?? (string) $batchMlValidationReport['classifier']) . '</td></tr>';
+print '<tr><td class="titlefield">' . $langs->trans('KreaBankMlSampleCount') . '</td><td>' . ((int) $batchMlValidationReport['sample_count']) . '</td></tr>';
+print '<tr><td class="titlefield">' . $langs->trans('KreaBankMlTrainTest') . '</td><td>' . ((int) $batchMlValidationReport['train_count']) . ' / ' . ((int) $batchMlValidationReport['test_count']) . '</td></tr>';
+print '<tr><td class="titlefield">' . $langs->trans('KreaBankMlMetrics') . '</td><td>' . kreabankPrice((float) $batchMlValidationReport['accuracy_pct']) . '% / ' . kreabankPrice((float) $batchMlValidationReport['precision_pct']) . '% / ' . kreabankPrice((float) $batchMlValidationReport['recall_pct']) . '%</td></tr>';
+print '<tr><td class="titlefield">' . $langs->trans('KreaBankMlConfusion') . '</td><td>' . ((int) $batchMlValidationReport['confusion']['tp']) . ' / ' . ((int) $batchMlValidationReport['confusion']['fp']) . ' / ' . ((int) $batchMlValidationReport['confusion']['tn']) . ' / ' . ((int) $batchMlValidationReport['confusion']['fn']) . '</td></tr>';
+print '<tr><td class="titlefield">' . $langs->trans('KreaBankMlAdditionalMetrics') . '</td><td>' . kreabankPrice($batchMlValidationReport['f1_pct']) . '% / ' . kreabankPrice($batchMlValidationReport['balanced_accuracy_pct']) . '% / ' . kreabankPrice($batchMlValidationReport['baseline_accuracy_pct']) . '%</td></tr>';
+print '<tr><td class="titlefield">' . $langs->trans('KreaBankMlExcludedSamples') . '</td><td>' . ((int) $batchMlValidationReport['legacy_sample_count']) . ' / ' . ((int) $batchMlValidationReport['invalid_sample_count']) . ' / ' . ((int) $batchMlValidationReport['duplicate_train_count']) . '</td></tr>';
+print '<tr><td class="titlefield">' . $langs->trans('KreaBankMlPredictions') . '</td><td>' . ((int) $batchMlValidationReport['evaluated_count']) . ' / ' . ((int) $batchMlValidationReport['prediction_errors']) . '</td></tr>';
+print '<tr><td class="titlefield">' . $langs->trans('KreaBankStatus') . '</td><td>' . (isset($batchMlStatusKeys[$batchMlValidationReport['status']]) ? $langs->trans($batchMlStatusKeys[$batchMlValidationReport['status']]) : dol_escape_htmltag((string) $batchMlValidationReport['status'])) . '</td></tr>';
 print '</table>';
 print '</div>';
 
 print '<br><div class="fichecenter">';
 print '<table class="noborder centpercent">';
-print '<tr class="liste_titre"><th colspan="2">' . $langs->trans('KreaBankIntegrityDiagnostics', (int) $integrityDiagnostics['entity']) . '</th></tr>';
-print '<tr><td class="titlefield">' . $langs->trans('KreaBankOrphanStagedLines') . '</td><td>' . ((int) $integrityDiagnostics['orphan_statement_lines']) . '</td></tr>';
-print '<tr><td class="titlefield">' . $langs->trans('KreaBankOrphanStatements') . '</td><td>' . ((int) $integrityDiagnostics['orphan_statements']) . '</td></tr>';
-print '<tr><td class="titlefield">' . $langs->trans('KreaBankOrphanBankMetadata') . '</td><td>' . ((int) $integrityDiagnostics['orphan_bankmeta_rows']) . '</td></tr>';
-print '<tr><td class="titlefield">' . $langs->trans('KreaBankMetadataAccountMismatches') . '</td><td>' . ((int) $integrityDiagnostics['bankmeta_account_mismatches']) . '</td></tr>';
-print '<tr><td class="titlefield">' . $langs->trans('KreaBankStatus') . '</td><td>' . (!empty($integrityDiagnostics['ok']) ? $langs->trans('KreaBankDiagnosticsOk') : $langs->trans('KreaBankDiagnosticsIssues')) . '</td></tr>';
+print '<tr class="liste_titre"><th colspan="2">' . $langs->trans('KreaBankIntegrityTitle', (int) $integrityDiagnostics['entity']) . '</th></tr>';
+print '<tr><td class="titlefield">' . $langs->trans('KreaBankIntegrityOrphanLines') . '</td><td>' . ((int) $integrityDiagnostics['orphan_statement_lines']) . '</td></tr>';
+print '<tr><td class="titlefield">' . $langs->trans('KreaBankIntegrityOrphanStatements') . '</td><td>' . ((int) $integrityDiagnostics['orphan_statements']) . '</td></tr>';
+print '<tr><td class="titlefield">' . $langs->trans('KreaBankIntegrityOrphanMetadata') . '</td><td>' . ((int) $integrityDiagnostics['orphan_bankmeta_rows']) . '</td></tr>';
+print '<tr><td class="titlefield">' . $langs->trans('KreaBankIntegrityAccountMismatch') . '</td><td>' . ((int) $integrityDiagnostics['bankmeta_account_mismatches']) . '</td></tr>';
+print '<tr><td class="titlefield">' . $langs->trans('KreaBankStatus') . '</td><td>' . $langs->trans(!empty($integrityDiagnostics['ok']) ? 'KreaBankDiagnosticOk' : 'KreaBankDiagnosticIssues') . '</td></tr>';
 print '</table>';
 print '</div>';
 
 print '<br><div class="fichecenter">';
 print '<table class="noborder centpercent">';
-print '<tr class="liste_titre"><th colspan="2">' . $langs->trans('KreaBankAuditRetentionDiagnostics', (int) $conf->entity) . '</th></tr>';
-print '<tr><td class="titlefield">' . $langs->trans('KreaBankRetentionDays') . '</td><td>' . ((int) $auditRetentionDiagnostics['retention_days']) . '</td></tr>';
-print '<tr><td class="titlefield">' . $langs->trans('KreaBankCutoffDate') . '</td><td>' . dol_escape_htmltag((string) $auditRetentionDiagnostics['cutoff_date']) . '</td></tr>';
-print '<tr><td class="titlefield">' . $langs->trans('KreaBankTotalAuditRows') . '</td><td>' . ((int) $auditRetentionDiagnostics['total_rows']) . '</td></tr>';
-print '<tr><td class="titlefield">' . $langs->trans('KreaBankPurgeableRows') . '</td><td>' . ((int) $auditRetentionDiagnostics['purgeable_rows']) . '</td></tr>';
+print '<tr class="liste_titre"><th colspan="2">' . $langs->trans('KreaBankAuditDiagnosticsTitle', (int) $conf->entity) . '</th></tr>';
+print '<tr><td class="titlefield">' . $langs->trans('KreaBankAuditRetentionDays') . '</td><td>' . ((int) $auditRetentionDiagnostics['retention_days']) . '</td></tr>';
+print '<tr><td class="titlefield">' . $langs->trans('KreaBankAuditCutoff') . '</td><td>' . dol_escape_htmltag((string) $auditRetentionDiagnostics['cutoff_date']) . '</td></tr>';
+print '<tr><td class="titlefield">' . $langs->trans('KreaBankAuditTotalRows') . '</td><td>' . ((int) $auditRetentionDiagnostics['total_rows']) . '</td></tr>';
+print '<tr><td class="titlefield">' . $langs->trans('KreaBankAuditPurgeableRows') . '</td><td>' . ((int) $auditRetentionDiagnostics['purgeable_rows']) . '</td></tr>';
 print '<tr><td class="titlefield">' . $langs->trans('KreaBankAuditDateRange') . '</td><td>' . dol_escape_htmltag((string) $auditRetentionDiagnostics['oldest_date']) . ' / ' . dol_escape_htmltag((string) $auditRetentionDiagnostics['newest_date']) . '</td></tr>';
-print '<tr><td class="titlefield">' . $langs->trans('KreaBankManualPurge') . '</td><td>';
+print '<tr><td class="titlefield">' . $langs->trans('KreaBankAuditManualPurge') . '</td><td>';
 print '<form method="POST" action="' . dol_escape_htmltag($_SERVER['PHP_SELF']) . '" style="display:inline-block">';
 print '<input type="hidden" name="token" value="' . newToken() . '">';
 print '<input type="hidden" name="action" value="purge_audit_retention">';
-print '<button class="button" type="submit">' . $langs->trans('KreaBankPurgeOldAuditRows') . '</button>';
+print '<button class="button" type="submit">' . $langs->trans('KreaBankAuditPurgeAction') . '</button>';
 print '</form>';
 print '</td></tr>';
 print '</table>';

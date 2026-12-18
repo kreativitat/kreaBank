@@ -8,6 +8,7 @@
  */
 
 require_once __DIR__ . '/../lib/kreabank.lib.php';
+require_once __DIR__ . '/KreaBankCustomerTransfer.class.php';
 
 /**
  * Multi-criteria matching engine.
@@ -44,15 +45,11 @@ class KreaBankMatcher
 	}
 
 	/** Recognize complete terminal/settlement identities, never the generic word TPA alone. */
-	public static function tpaSettlementIdentity($description)
+	public static function tpaSettlementIdentity($description, array $rules = array())
 	{
-		$text = trim((string) preg_replace('/\s+/u', ' ', (string) $description));
-		if (preg_match('/\b(?:ESTORNO|DEVOLU[CÇ][AÃ]O|COMISS[AÃ]O|CANCELAMENTO|REFUND|CHARGEBACK)\b/iu', $text)) { return ''; }
-		if (!preg_match('/^FECHO TPA (?:([0-9]{5,12})\/([0-9]{5,12})\/([0-9]{1,6})|([0-9]{5,12}) PER[IÍ]ODO N[.º°]? ?([0-9]{1,6}))(?= |$)/iu', $text, $match)) {
-			return '';
-		}
-		$parts = !empty($match[1]) ? array_slice($match, 1, 3) : array_slice($match, 4, 2);
-		return implode('/', $parts);
+		require_once __DIR__ . '/KreaBankAutomaticReceiptRules.class.php';
+		$descriptor = KreaBankAutomaticReceiptRules::match($description, $rules);
+		return ($descriptor['kind'] ?? '') === 'terminal' ? $descriptor['identity'] : '';
 	}
 
 	/**
@@ -94,6 +91,9 @@ class KreaBankMatcher
 				'details' => $scoreData['details'],
 				'strategy_level' => $scoreData['strategy_level'],
 			);
+			if (!empty($document['customer_transfer'])) {
+				$suggestions[count($suggestions) - 1]['customer_transfer'] = $document['customer_transfer'];
+			}
 		}
 
 		usort($suggestions, static function ($a, $b) {
@@ -123,6 +123,9 @@ class KreaBankMatcher
 	 */
 	public function scoreLineToDocument($line, $document, $patterns, $dateTolerance = 3)
 	{
+		if (!empty($document['customer_transfer']) && !KreaBankCustomerTransfer::matchesSource($document['customer_transfer'],$line)) {
+			return array('score'=>0,'details'=>array(),'strategy_level'=>0);
+		}
 		$score = 0;
 		$details = array();
 		$strategyLevel = 0;
@@ -181,12 +184,22 @@ class KreaBankMatcher
 		$lineRefText = kreabankNormalizeText(($line['payment_reference'] ?? '') . ' ' . ($line['description'] ?? ''));
 		$docRef = kreabankNormalizeText(($document['ref'] ?? ''));
 		$docRefClients = $this->extractNormalizedReferences(($document['ref_client'] ?? ''));
-		if ($this->hasStrongPaymentReferenceMatch(($line['payment_reference'] ?? ''), ($document['ref'] ?? ''))) {
+		$transferPaymentReference = false; $transferDescriptionReference = false;
+		foreach (array('number','ref') as $field) {
+			$reference = (string) ($document['customer_transfer'][$field] ?? '');
+			$core = $this->normalizeReferenceCore($reference);
+			if (strlen($core) < self::STRONG_REFERENCE_MIN_LENGTH || !preg_match('/[0-9]/',$core)) { continue; }
+			$transferPaymentReference = $transferPaymentReference || $this->hasStrongPaymentReferenceMatch(($line['payment_reference'] ?? ''),$reference);
+			$normalized = kreabankNormalizeText($reference);
+			$transferDescriptionReference = $transferDescriptionReference || ($normalized !== ''
+				&& preg_match('/(?<![a-z0-9])' . preg_quote($normalized,'/') . '(?![a-z0-9])/i',$lineRefText) === 1);
+		}
+		if ($transferPaymentReference || $this->hasStrongPaymentReferenceMatch(($line['payment_reference'] ?? ''), ($document['ref'] ?? ''))) {
 			$score += 120;
 			$details[] = 'ref_payment';
 			$hasStrongReferenceMatch = true;
 			$strategyLevel = max($strategyLevel, 3);
-		} elseif ($docRef !== '' && strpos($lineRefText, $docRef) !== false) {
+		} elseif ($transferDescriptionReference || ($docRef !== '' && strpos($lineRefText, $docRef) !== false)) {
 			$score += 50;
 			$details[] = 'ref_exact';
 			$hasStrongReferenceMatch = true;
