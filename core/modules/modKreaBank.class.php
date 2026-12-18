@@ -52,7 +52,7 @@ class modKreaBank extends DolibarrModules
 		$this->editor_url = 'http://kreativitat.com';
 		$this->version = '1.21.8';
 		$this->const_name = 'MAIN_MODULE_' . strtoupper($this->name);
-		$this->picto = 'bank.svg@kreabank';
+		$this->picto = 'kreaproducts@kreaproducts';
 
 		$this->module_parts = array(
 			'triggers' => 0,

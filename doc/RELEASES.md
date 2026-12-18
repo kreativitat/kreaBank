@@ -4,8 +4,7 @@
 
 - Allow signed manual reconciliation of one or more customer credit-note refunds
   on an outgoing bank movement in the reconciliation-list workspace.
-- Expand German translations and localize the import wizard. Bundle bank icons
-  for module setup and information pages.
+- Expand German translations and localize the import wizard.
 
 ## 1.21.8 — 2026-12-04
 
