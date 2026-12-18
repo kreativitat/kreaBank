@@ -1,5 +1,18 @@
 # Generic
 # Opening reconciliation
+KreaBankImportStep=Step %s
+KreaBankImportReviewConfirm=Review import and confirm.
+KreaBankImportReviewDuplicates=Review possible duplicates and decide what to import.
+KreaBankImportMappingEditor=Field mapping editor
+KreaBankImportShowMappingEditor=Show field mapping editor
+KreaBankImportLayoutSignature=Layout signature
+KreaBankImportConfirmedDuplicateActions=This file import is already confirmed. Choose the actions for possible duplicates below.
+KreaBankImportSkippedDuplicatesReview=Some possible duplicates were skipped on confirmation. Select lines to import or finish keeping them skipped.
+KreaBankImportShowMapping=Show field mapping
+KreaBankImportHideMapping=Hide field mapping
+KreaBankClassifier=Classifier
+KreaBankImportReviewMapping=Review import mapping
+
 KreaBankOpeningTitle=Opening reconciliation
 KreaBankOpeningPurpose=Establish a confirmed opening position for each bank account. Movements before the start date are treated as historically reconciled; reconciliation continues normally from that date.
 KreaBankOpeningOverview=Applied opening positions
